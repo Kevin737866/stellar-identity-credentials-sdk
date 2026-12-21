@@ -12,14 +12,13 @@ import {
   Networks,
   Contract,
   Address,
+  Keypair,
   nativeToScVal,
   scValToNative,
+  xdr,
 } from 'stellar-sdk';
-import {
-  StellarIdentityConfig,
-  TransactionOptions,
-} from './types';
-import { StellarIdentityError, ErrorCode, mapContractError } from './errors';
+import { StellarIdentityConfig } from './types';
+import { StellarIdentityError, ErrorCode } from './errors';
 import { Logger } from './logger';
 
 const encoder = new TextEncoder();
@@ -43,98 +42,58 @@ export class StatusListClient {
   private config: StellarIdentityConfig;
   private contract: Contract;
   private logger: Logger;
+  private networkPassphrase: string;
 
   constructor(config: StellarIdentityConfig, contractAddress: string) {
     this.config = config;
     this.rpc = new SorobanRpc.Server(config.rpcUrl);
     this.contract = new Contract(contractAddress);
-    this.logger = Logger.getInstance();
+    this.logger = Logger.get('status-list');
+    this.networkPassphrase = config.networkPassphrase ?? Networks.TESTNET;
   }
 
   /**
    * Create a new status list with the given number of entries.
-   * @param admin - The admin/issuer keypair
-   * @param listId - Unique identifier for the list
-   * @param size - Number of bits/entries (1 .. 100000)
    */
   async createStatusList(
-    admin: import('stellar-sdk').Keypair,
+    admin: Keypair,
     listId: string,
     size: number,
   ): Promise<void> {
     this.logger.info(`Creating status list: ${listId} with size ${size}`);
 
-    const account = await this.rpc.getAccount(admin.publicKey());
     const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
+      new Address(admin.publicKey()).toScVal(),
       nativeToScVal(encodeStr(listId)),
       nativeToScVal(size, { type: 'u32' }),
     ];
 
-    const transaction = new TransactionBuilder(account, {
-      fee: this.config.fee ?? '100',
-      networkPassphrase: this.config.networkPassphrase ?? Networks.TESTNET,
-    })
-      .addOperation(this.contract.call('create_status_list', ...args))
-      .setTimeout(TransactionBuilder.TimeoutInfinite)
-      .build();
-
-    transaction.sign(admin);
-    const result = await this.rpc.sendTransaction(transaction);
-    if (result.status !== 'Ok') {
-      throw new StellarIdentityError(
-        ErrorCode.CONTRACT_ERROR,
-        `Failed to create status list: ${result.errorResult?.result()}`,
-      );
-    }
+    await this.invoke(admin, 'create_status_list', args, 'Failed to create status list');
   }
 
   /**
    * Update the revocation status of a credential at a given index.
-   * @param admin - The admin/issuer keypair
-   * @param listId - Status list identifier
-   * @param index - Credential index in the list
-   * @param revoked - true to revoke, false to un-revoke
    */
   async updateStatusListEntry(
-    admin: import('stellar-sdk').Keypair,
+    admin: Keypair,
     listId: string,
     index: number,
     revoked: boolean,
   ): Promise<void> {
     this.logger.info(`Updating status list entry: ${listId}[${index}] = ${revoked}`);
 
-    const account = await this.rpc.getAccount(admin.publicKey());
     const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
+      new Address(admin.publicKey()).toScVal(),
       nativeToScVal(encodeStr(listId)),
       nativeToScVal(index, { type: 'u32' }),
       nativeToScVal(revoked),
     ];
 
-    const transaction = new TransactionBuilder(account, {
-      fee: this.config.fee ?? '100',
-      networkPassphrase: this.config.networkPassphrase ?? Networks.TESTNET,
-    })
-      .addOperation(this.contract.call('update_status_list_entry', ...args))
-      .setTimeout(TransactionBuilder.TimeoutInfinite)
-      .build();
-
-    transaction.sign(admin);
-    const result = await this.rpc.sendTransaction(transaction);
-    if (result.status !== 'Ok') {
-      throw new StellarIdentityError(
-        ErrorCode.CONTRACT_ERROR,
-        `Failed to update status list entry: ${result.errorResult?.result()}`,
-      );
-    }
+    await this.invoke(admin, 'update_status_list_entry', args, 'Failed to update status list entry');
   }
 
   /**
    * Check whether a credential at a given index has been revoked.
-   * @param listId - Status list identifier
-   * @param index - Credential index in the list
-   * @returns true if revoked, false otherwise
    */
   async checkStatusList(
     listId: string,
@@ -147,98 +106,38 @@ export class StatusListClient {
       nativeToScVal(index, { type: 'u32' }),
     ];
 
-    const result = await this.rpc.simulateTransaction(
-      // @ts-expect-error - simulateTransaction accepts a partial tx
-      new TransactionBuilder(
-        await this.rpc.getAccount(this.config.publicKey ?? 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'),
-        {
-          fee: '100',
-          networkPassphrase: this.config.networkPassphrase ?? Networks.TESTNET,
-        },
-      )
-        .addOperation(this.contract.call('check_status_list_entry', ...args))
-        .setTimeout(30)
-        .build(),
-    );
-
-    if (result.error) {
-      throw mapContractError(result.error);
-    }
-
-    const retVal = result.result?.retval;
-    return scValToNative(retVal) as boolean;
+    const retval = await this.simulateRead('check_status_list_entry', args);
+    return Boolean(scValToNative(retval));
   }
 
   /**
    * Dynamically expand a status list to accommodate more entries.
-   * @param admin - The admin/issuer keypair
-   * @param listId - Status list identifier
-   * @param minSize - Minimum required size
-   * @returns New size of the list
    */
   async expandStatusList(
-    admin: import('stellar-sdk').Keypair,
+    admin: Keypair,
     listId: string,
     minSize: number,
   ): Promise<number> {
     this.logger.info(`Expanding status list: ${listId} to at least ${minSize}`);
 
-    const account = await this.rpc.getAccount(admin.publicKey());
     const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
+      new Address(admin.publicKey()).toScVal(),
       nativeToScVal(encodeStr(listId)),
       nativeToScVal(minSize, { type: 'u32' }),
     ];
 
-    const transaction = new TransactionBuilder(account, {
-      fee: this.config.fee ?? '100',
-      networkPassphrase: this.config.networkPassphrase ?? Networks.TESTNET,
-    })
-      .addOperation(this.contract.call('expand_status_list', ...args))
-      .setTimeout(TransactionBuilder.TimeoutInfinite)
-      .build();
-
-    transaction.sign(admin);
-    const result = await this.rpc.sendTransaction(transaction);
-    if (result.status !== 'Ok') {
-      throw new StellarIdentityError(
-        ErrorCode.CONTRACT_ERROR,
-        `Failed to expand status list: ${result.errorResult?.result()}`,
-      );
-    }
-
-    // Fetch the updated metadata to get the new size
+    await this.invoke(admin, 'expand_status_list', args, 'Failed to expand status list');
     const meta = await this.getMetadata(listId);
     return meta.size;
   }
 
   /**
    * Get metadata for a status list.
-   * @param listId - Status list identifier
    */
   async getMetadata(listId: string): Promise<StatusListMetadata> {
     const args = [nativeToScVal(encodeStr(listId))];
-
-    const result = await this.rpc.simulateTransaction(
-      // @ts-expect-error - simulateTransaction accepts a partial tx
-      new TransactionBuilder(
-        await this.rpc.getAccount(this.config.publicKey ?? 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'),
-        {
-          fee: '100',
-          networkPassphrase: this.config.networkPassphrase ?? Networks.TESTNET,
-        },
-      )
-        .addOperation(this.contract.call('get_metadata', ...args))
-        .setTimeout(30)
-        .build(),
-    );
-
-    if (result.error) {
-      throw mapContractError(result.error);
-    }
-
-    const retVal = result.result?.retval;
-    const native = scValToNative(retVal) as Record<string, unknown>;
+    const retval = await this.simulateRead('get_metadata', args);
+    const native = scValToNative(retval) as Record<string, unknown>;
     return {
       id: String(native.id ?? ''),
       issuer: String(native.issuer ?? ''),
@@ -248,5 +147,67 @@ export class StatusListClient {
       lastUpdated: Number(native.last_updated ?? 0),
       active: Boolean(native.active ?? false),
     };
+  }
+
+  private async invoke(
+    admin: Keypair,
+    method: string,
+    args: xdr.ScVal[],
+    errorPrefix: string,
+  ): Promise<void> {
+    const account = await this.rpc.getAccount(admin.publicKey());
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(this.contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
+
+    const prepared = await this.rpc.prepareTransaction(tx);
+    prepared.sign(admin);
+    const result = await this.rpc.sendTransaction(prepared);
+    if (result.status === 'ERROR') {
+      throw new StellarIdentityError(
+        ErrorCode.CONTRACT_ERROR,
+        `${errorPrefix}: ${JSON.stringify(result.errorResult)}`,
+      );
+    }
+  }
+
+  private async simulateRead(method: string, args: xdr.ScVal[]): Promise<xdr.ScVal> {
+    const source = this.config.publicKey;
+    if (!source) {
+      throw new StellarIdentityError(
+        ErrorCode.INVALID_CONFIG,
+        'publicKey is required for status list read operations',
+      );
+    }
+
+    const account = await this.rpc.getAccount(source);
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(this.contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
+
+    const sim = await this.rpc.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(sim)) {
+      throw new StellarIdentityError(
+        ErrorCode.CONTRACT_ERROR,
+        (sim as SorobanRpc.Api.SimulateTransactionErrorResponse).error,
+      );
+    }
+
+    const retval = (sim as SorobanRpc.Api.SimulateTransactionSuccessResponse).result?.retval;
+    if (!retval) {
+      throw new StellarIdentityError(
+        ErrorCode.CONTRACT_ERROR,
+        `No return value from contract method '${method}'`,
+      );
+    }
+    return retval;
   }
 }
