@@ -25,22 +25,89 @@ import {
 } from './networks';
 
 // ---------------------------------------------------------------------------
-// Contract address patterns (Stellar contract IDs are 64 hex chars)
+// Contract address patterns (Soroban contract IDs are StrKey `C...` strings)
 // ---------------------------------------------------------------------------
 
-const CONTRACT_ID_REGEX = /^[0-9a-fA-F]{64}$/;
+/**
+ * A Soroban contract identifier is a StrKey-encoded 32-byte value: the
+ * version byte `0x10` (contract) followed by 32 payload bytes and a 2-byte
+ * CRC16-XModem checksum, base32-encoded with the standard alphabet and no
+ * padding. That yields exactly 56 characters starting with `C`.
+ */
+const CONTRACT_ID_REGEX = /^C[A-Z2-7]{55}$/;
+
+const STRKEY_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const CONTRACT_STRKEY_VERSION = 0x10;
+
+function crc16Xmodem(bytes: Uint8Array): number {
+  let crc = 0x0000;
+  for (const byte of bytes) {
+    crc ^= byte << 8;
+    for (let i = 0; i < 8; i++) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+function base32Decode(input: string): Uint8Array | null {
+  const out: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of input) {
+    const value = STRKEY_ALPHABET.indexOf(char);
+    if (value === -1) return null;
+    buffer = (buffer << 5) | value;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buffer >> bits) & 0xff);
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+/**
+ * Returns `true` when `address` is a well-formed Soroban contract StrKey
+ * (`C...`, 56 chars, valid base32, version byte and CRC16 checksum).
+ */
+export function isValidContractId(address: string): boolean {
+  if (!CONTRACT_ID_REGEX.test(address)) return false;
+  const decoded = base32Decode(address);
+  if (!decoded || decoded.length !== 35) return false;
+  if (decoded[0] !== CONTRACT_STRKEY_VERSION) return false;
+  const payload = decoded.subarray(0, 33);
+  const checksum = (decoded[33] << 8) | decoded[34];
+  return crc16Xmodem(payload) === checksum;
+}
 
 // ---------------------------------------------------------------------------
 // Default configurations for each network
 // ---------------------------------------------------------------------------
 
 /**
+ * Networks for which no verified deployment manifest has been published yet.
+ * Using one of these configurations fails fast with an actionable error that
+ * names the missing deployment instead of a cryptic validation failure.
+ */
+export const UNCONFIGURED_NETWORKS: ReadonlyArray<StellarNetworkName> = [
+  'mainnet',
+  'futurenet',
+];
+
+/**
  * Pre-built configuration presets for Stellar networks.
- * Each preset includes the canonical contract addresses for that network.
+ *
+ * Contract addresses are sourced from the deployment manifests published by
+ * the deploy workflows (`deployments/<network>.json`). Networks without a
+ * published manifest are marked unconfigured: their contract ids are empty
+ * and constructing the SDK with them throws a ConfigurationError naming the
+ * missing deployment.
  *
  * @example
  * ```typescript
  * import { DEFAULT_CONFIGS } from '@stellar-identity/sdk';
+ * // Requires a published testnet deployment manifest.
  * const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
  * ```
  */
@@ -51,12 +118,12 @@ export const DEFAULT_CONFIGS: Readonly<Record<StellarNetworkName, StellarIdentit
     horizonUrl: NETWORK_PRESETS.testnet.horizonUrl,
     protocolVersion: NETWORK_PRESETS.testnet.protocolVersion,
     contracts: {
-      didRegistry: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822a',
-      credentialIssuer: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822b',
-      reputationScore: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822c',
-      zkAttestation: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822d',
-      complianceFilter: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822e',
-      schemaRegistry: '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822f',
+      didRegistry: '',
+      credentialIssuer: '',
+      reputationScore: '',
+      zkAttestation: '',
+      complianceFilter: '',
+      schemaRegistry: '',
     },
   },
   mainnet: {
@@ -94,8 +161,9 @@ export const DEFAULT_CONFIGS: Readonly<Record<StellarNetworkName, StellarIdentit
 // ---------------------------------------------------------------------------
 
 /**
- * Validates a contract address format (must be a 64-character hex string).
- * Returns the address unchanged if valid, throws ConfigurationError otherwise.
+ * Validates a contract address format (must be a Soroban StrKey `C...`
+ * contract identifier). Returns the address unchanged if valid, throws
+ * ConfigurationError otherwise.
  *
  * @param address - The contract address to validate
  * @param contractName - Human-readable name for error messages
@@ -109,16 +177,18 @@ export function validateContractAddress(
     throw new ConfigurationError(
       ErrorCode.ConfigMissingContract,
       `Contract address for "${contractName}" is missing or empty. ` +
-        `Deploy the contract on the target network and update your configuration.`,
+        `No deployment manifest has been published for this network. ` +
+        `Deploy the contracts on the target network and populate the configuration ` +
+        `from the deployment manifest (deployments/<network>.json).`,
       { contractName },
     );
   }
 
-  if (!CONTRACT_ID_REGEX.test(address)) {
+  if (!isValidContractId(address)) {
     throw new ConfigurationError(
       ErrorCode.ConfigMissingContract,
       `Invalid contract address for "${contractName}": "${address}". ` +
-        `Expected a 64-character hex string.`,
+        `Expected a Soroban contract identifier (StrKey "C..." format, 56 characters).`,
       { contractName, address },
     );
   }
@@ -181,14 +251,39 @@ export function validateConfig(config: StellarIdentityConfig): StellarIdentityCo
     }
   }
 
-  validateContractAddress(config.contracts.didRegistry, 'DID Registry');
-  validateContractAddress(config.contracts.credentialIssuer, 'Credential Issuer');
-  validateContractAddress(config.contracts.reputationScore, 'Reputation Score');
-  validateContractAddress(config.contracts.zkAttestation, 'ZK Attestation');
-  validateContractAddress(config.contracts.complianceFilter, 'Compliance Filter');
-  // Schema Registry was previously omitted here, so a malformed or empty
-  // address passed validation and only failed at submission time.
-  validateContractAddress(config.contracts.schemaRegistry, 'Schema Registry');
+  const contractEntries: Array<[keyof StellarIdentityConfig['contracts'], string]> = [
+    ['didRegistry', 'DID Registry'],
+    ['credentialIssuer', 'Credential Issuer'],
+    ['reputationScore', 'Reputation Score'],
+    ['zkAttestation', 'ZK Attestation'],
+    ['complianceFilter', 'Compliance Filter'],
+    // Schema Registry was previously omitted here, so a malformed or empty
+    // address passed validation and only failed at submission time.
+    ['schemaRegistry', 'Schema Registry'],
+  ];
+
+  const missing = contractEntries.filter(
+    ([key]) => !config.contracts[key] || config.contracts[key].trim().length === 0,
+  );
+
+  if (missing.length > 0) {
+    throw new ConfigurationError(
+      ErrorCode.ConfigMissingContract,
+      `Network "${config.network}" is not configured: no deployment manifest has been ` +
+        `published for it (missing contract ids: ${missing.map(([, name]) => name).join(', ')}). ` +
+        `Deploy the contracts on "${config.network}" and populate the configuration from ` +
+        `the deployment manifest (deployments/${config.network}.json), or pass explicit ` +
+        `contract addresses.`,
+      {
+        network: config.network,
+        missingContracts: missing.map(([key]) => key),
+      },
+    );
+  }
+
+  for (const [key, name] of contractEntries) {
+    validateContractAddress(config.contracts[key], name);
+  }
 
   return config;
 }
@@ -452,7 +547,7 @@ export async function comprehensiveHealthCheck(
  * ```typescript
  * const config = new ConfigBuilder('testnet')
  *   .withRpcUrl('http://localhost:8000/soroban/rpc')
- *   .withContract('didRegistry', '0x1234...')
+ *   .withContract('didRegistry', 'C...')
  *   .withKeypair(myKeypair)
  *   .build();
  * ```
@@ -461,7 +556,12 @@ export class ConfigBuilder {
   private config: StellarIdentityConfig;
 
   constructor(network: 'mainnet' | 'testnet' | 'futurenet') {
-    this.config = { ...DEFAULT_CONFIGS[network], network };
+    const base = DEFAULT_CONFIGS[network];
+    this.config = {
+      ...base,
+      network,
+      contracts: { ...base.contracts },
+    };
   }
 
   withRpcUrl(url: string): this {

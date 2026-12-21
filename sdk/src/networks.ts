@@ -84,6 +84,15 @@ export interface StellarNetworkConfig {
   isCanonical: boolean;
   /** Whether the network carries real value. Defaults to `false`. */
   isProduction: boolean;
+  /**
+   * `true` when no verified deployment of the identity contracts is known for
+   * this network, so the caller must supply contract addresses themselves.
+   *
+   * This is an explicit marker rather than an empty string: an unconfigured
+   * network is a known state, and using it without supplying addresses should
+   * fail with an actionable message naming the missing deployment.
+   */
+  isUnconfigured?: boolean;
 }
 
 // Official Stellar network passphrases. These are fixed by the protocol and
@@ -97,12 +106,15 @@ const PASSPHRASES: Record<StellarNetworkName, string> = {
 /**
  * The three canonical networks, as complete configurations.
  *
- * Note that mainnet and futurenet ship with empty contract addresses: there is
- * no public deployment of the identity contracts on those networks, and
- * hard-coding placeholder hashes would produce transactions to an address
- * nobody controls. {@link validateNetworkConfig} therefore requires the caller
- * to supply them, which fails loudly at configuration time rather than at
- * submission time.
+ * None of the canonical networks ships with hard-coded contract addresses:
+ * there is no verified public deployment of the identity contracts on mainnet
+ * or futurenet, and placeholder hashes would produce transactions to an
+ * address nobody controls. Each preset is therefore marked
+ * `isUnconfigured: true` and the caller must supply contract addresses (from
+ * the deployment manifest or environment) before using it.
+ *
+ * {@link assertNetworkConfigured} turns that into an actionable error naming
+ * the missing deployment, rather than a cryptic validation failure.
  *
  * @category Utilities
  */
@@ -115,6 +127,7 @@ export const NETWORK_PRESETS: Readonly<Record<StellarNetworkName, StellarNetwork
     protocolVersion: 22,
     isCanonical: true,
     isProduction: true,
+    isUnconfigured: true,
   },
   testnet: {
     name: 'testnet',
@@ -124,6 +137,7 @@ export const NETWORK_PRESETS: Readonly<Record<StellarNetworkName, StellarNetwork
     protocolVersion: 22,
     isCanonical: true,
     isProduction: false,
+    isUnconfigured: true,
   },
   futurenet: {
     name: 'futurenet',
@@ -133,8 +147,39 @@ export const NETWORK_PRESETS: Readonly<Record<StellarNetworkName, StellarNetwork
     protocolVersion: 22,
     isCanonical: true,
     isProduction: false,
+    isUnconfigured: true,
   },
 };
+
+/**
+ * `true` when the network has no verified contract deployment and the caller
+ * must supply contract addresses themselves.
+ *
+ * @category Utilities
+ */
+export function isNetworkUnconfigured(config: StellarNetworkConfig): boolean {
+  return config.isUnconfigured === true;
+}
+
+/**
+ * Throw an actionable error when a network has no verified deployment.
+ *
+ * The message names the network and states what the caller must do, so an
+ * unconfigured preset fails fast with a clear instruction instead of a
+ * cryptic validation error about an empty contract address.
+ *
+ * @category Utilities
+ */
+export function assertNetworkConfigured(config: StellarNetworkConfig): void {
+  if (!isNetworkUnconfigured(config)) return;
+  throw new ConfigurationError(
+    ErrorCode.ConfigMissingContract,
+    `Network "${config.name}" has no verified deployment of the identity contracts. ` +
+      'Supply the contract addresses from a deployment manifest or environment variables ' +
+      '(see the deploy workflow output) before constructing the SDK with this network.',
+    { network: config.name, unconfigured: true },
+  );
+}
 
 /**
  * Return the preset for a canonical network.
@@ -262,6 +307,12 @@ export function validateNetworkConfig(config: StellarNetworkConfig): string[] {
   }
   if (config.protocolVersion < 1) {
     problems.push(`network "${config.name}" has an invalid protocol version`);
+  }
+  if (config.isUnconfigured) {
+    problems.push(
+      `network "${config.name}" has no verified contract deployment; supply contract addresses ` +
+        'from a deployment manifest or environment before use',
+    );
   }
 
   return problems;
@@ -466,5 +517,6 @@ export function resolveNetwork(
 export function describeNetwork(config: StellarNetworkConfig): string {
   const kind = config.isProduction ? 'production' : config.isCanonical ? 'test' : 'custom';
   const host = config.rpcUrl ? ` (${new URL(config.rpcUrl).host})` : '';
-  return `${config.name} — ${kind}${host}`;
+  const state = config.isUnconfigured ? ' [unconfigured: no verified contract deployment]' : '';
+  return `${config.name} — ${kind}${host}${state}`;
 }

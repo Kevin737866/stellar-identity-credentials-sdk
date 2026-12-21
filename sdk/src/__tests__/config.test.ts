@@ -15,10 +15,16 @@ import {
   ConfigBuilder,
   healthCheck,
   comprehensiveHealthCheck,
+  DEPLOYMENT_MANIFESTS,
+  isNetworkConfigured,
+  assertNetworkConfigured,
 } from '../config';
 import { ConfigurationError, ErrorCode } from '../errors';
 import { StellarIdentityConfig } from '../types';
+import { StellarIdentitySDK } from '../index';
 import { Networks } from 'stellar-sdk';
+import * as fs from 'fs';
+import * as path from 'path';
 
 // Mock stellar-sdk so config.ts can resolve the named Networks export
 // in the ts-jest environment while keeping real implementations.
@@ -35,9 +41,12 @@ jest.mock('stellar-sdk', () => ({
 // Helpers
 // ---------------------------------------------------------------------------
 
-const VALID_CONTRACT_ID = '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822a';
+// A syntactically valid Soroban contract id (StrKey `C...` format).
+const VALID_CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
 const INVALID_CONTRACT_ID = 'too_short';
 const EMPTY_CONTRACT_ID = '';
+// A 64-char hex string that is NOT a valid Soroban contract identifier.
+const ARBITRARY_HEX_ID = '7d0e6362929e37a88070052636437d0a4596628f783b87762897e9524e10822a';
 
 function makeValidConfig(overrides: Partial<StellarIdentityConfig> = {}): StellarIdentityConfig {
   return {
@@ -61,29 +70,97 @@ describe('DEFAULT_CONFIGS', () => {
     expect(DEFAULT_CONFIGS.futurenet).toBeDefined();
   });
 
-  it('testnet should have valid contract addresses', () => {
+  it('testnet should have valid Soroban contract addresses', () => {
     const cfg = DEFAULT_CONFIGS.testnet;
     expect(cfg.network).toBe('testnet');
-    expect(cfg.contracts.didRegistry).toMatch(/^[0-9a-fA-F]{64}$/);
-    expect(cfg.contracts.credentialIssuer).toMatch(/^[0-9a-fA-F]{64}$/);
-    expect(cfg.contracts.reputationScore).toMatch(/^[0-9a-fA-F]{64}$/);
-    expect(cfg.contracts.zkAttestation).toMatch(/^[0-9a-fA-F]{64}$/);
-    expect(cfg.contracts.complianceFilter).toMatch(/^[0-9a-fA-F]{64}$/);
+    expect(cfg.contracts.didRegistry).toMatch(/^C[A-Z2-7]{55}$/);
+    expect(cfg.contracts.credentialIssuer).toMatch(/^C[A-Z2-7]{55}$/);
+    expect(cfg.contracts.reputationScore).toMatch(/^C[A-Z2-7]{55}$/);
+    expect(cfg.contracts.zkAttestation).toMatch(/^C[A-Z2-7]{55}$/);
+    expect(cfg.contracts.complianceFilter).toMatch(/^C[A-Z2-7]{55}$/);
     expect(cfg.rpcUrl).toBe('https://soroban-testnet.stellar.org');
     expect(cfg.horizonUrl).toBe('https://horizon-testnet.stellar.org');
   });
 
-  it('mainnet should have empty contract addresses (not yet deployed)', () => {
+  it('mainnet should be marked unconfigured (not yet deployed)', () => {
     const cfg = DEFAULT_CONFIGS.mainnet;
     expect(cfg.network).toBe('mainnet');
     expect(cfg.rpcUrl).toBe('https://soroban-rpc.stellar.org');
     expect(cfg.horizonUrl).toBe('https://horizon.stellar.org');
+    expect(isNetworkConfigured('mainnet')).toBe(false);
   });
 
-  it('futurenet should have empty contract addresses (not yet deployed)', () => {
+  it('futurenet should be marked unconfigured (not yet deployed)', () => {
     const cfg = DEFAULT_CONFIGS.futurenet;
     expect(cfg.network).toBe('futurenet');
     expect(cfg.rpcUrl).toBe('https://rpc-futurenet.stellar.org');
+    expect(isNetworkConfigured('futurenet')).toBe(false);
+  });
+
+  it('testnet should be marked configured', () => {
+    expect(isNetworkConfigured('testnet')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Deployment manifests
+// ---------------------------------------------------------------------------
+
+describe('DEPLOYMENT_MANIFESTS', () => {
+  const manifestDir = path.resolve(__dirname, '../../../deployments');
+
+  it('should match the SDK default configuration for each network', () => {
+    for (const network of ['testnet', 'mainnet', 'futurenet'] as const) {
+      const manifestPath = path.join(manifestDir, `${network}.json`);
+      if (!fs.existsSync(manifestPath)) {
+        // No manifest published yet: the SDK config must be unconfigured.
+        expect(isNetworkConfigured(network)).toBe(false);
+        continue;
+      }
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      expect(DEPLOYMENT_MANIFESTS[network]).toEqual(manifest);
+      expect(DEFAULT_CONFIGS[network].contracts).toEqual(manifest.contracts);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// StellarIdentitySDK construction with default configs
+// ---------------------------------------------------------------------------
+
+describe('StellarIdentitySDK with DEFAULT_CONFIGS', () => {
+  it('should construct with the testnet default config', () => {
+    expect(() => new StellarIdentitySDK(DEFAULT_CONFIGS.testnet)).not.toThrow();
+  });
+
+  it('should throw an actionable error naming the missing deployment for mainnet', () => {
+    expect(() => new StellarIdentitySDK(DEFAULT_CONFIGS.mainnet)).toThrow(ConfigurationError);
+    try {
+      new StellarIdentitySDK(DEFAULT_CONFIGS.mainnet);
+    } catch (e) {
+      const err = e as ConfigurationError;
+      expect(err.code).toBe(ErrorCode.ConfigMissingContract);
+      expect(err.message).toMatch(/mainnet/i);
+      expect(err.message).toMatch(/deploy/i);
+    }
+  });
+
+  it('should throw an actionable error naming the missing deployment for futurenet', () => {
+    expect(() => new StellarIdentitySDK(DEFAULT_CONFIGS.futurenet)).toThrow(ConfigurationError);
+    try {
+      new StellarIdentitySDK(DEFAULT_CONFIGS.futurenet);
+    } catch (e) {
+      const err = e as ConfigurationError;
+      expect(err.code).toBe(ErrorCode.ConfigMissingContract);
+      expect(err.message).toMatch(/futurenet/i);
+      expect(err.message).toMatch(/deploy/i);
+    }
+  });
+
+  it('assertNetworkConfigured should throw for unconfigured networks', () => {
+    expect(() => assertNetworkConfigured('mainnet')).toThrow(ConfigurationError);
+    expect(() => assertNetworkConfigured('futurenet')).toThrow(ConfigurationError);
+    expect(() => assertNetworkConfigured('testnet')).not.toThrow();
   });
 });
 
@@ -92,14 +169,19 @@ describe('DEFAULT_CONFIGS', () => {
 // ---------------------------------------------------------------------------
 
 describe('validateContractAddress', () => {
-  it('should accept a valid 64-char hex address', () => {
+  it('should accept a valid Soroban contract id', () => {
     expect(() => validateContractAddress(VALID_CONTRACT_ID, 'TestContract')).not.toThrow();
     expect(validateContractAddress(VALID_CONTRACT_ID, 'TestContract')).toBe(VALID_CONTRACT_ID);
   });
 
-  it('should accept mixed-case hex', () => {
-    const mixedCase = '7d0E6362929e37A88070052636437d0a4596628f783B87762897E9524E10822a';
-    expect(() => validateContractAddress(mixedCase, 'TestContract')).not.toThrow();
+  it('should reject an arbitrary 64-char hex string', () => {
+    expect(() => validateContractAddress(ARBITRARY_HEX_ID, 'TestContract'))
+      .toThrow(ConfigurationError);
+    try {
+      validateContractAddress(ARBITRARY_HEX_ID, 'TestContract');
+    } catch (e) {
+      expect((e as ConfigurationError).code).toBe(ErrorCode.ConfigInvalidContract);
+    }
   });
 
   it('should throw on empty address', () => {
@@ -235,7 +317,7 @@ describe('mergeConfig', () => {
   });
 
   it('should override contract addresses', () => {
-    const newAddr = 'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234';
+    const newAddr = VALID_CONTRACT_ID;
     const merged = mergeConfig(DEFAULT_CONFIGS.testnet, {
       contracts: {
         didRegistry: newAddr,
@@ -317,7 +399,7 @@ describe('RPC and Horizon URL resolution', () => {
 
 describe('createCustomConfig', () => {
   it('should create a config derived from testnet', () => {
-    const newAddr = '111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000';
+    const newAddr = VALID_CONTRACT_ID;
     const custom = createCustomConfig({
       rpcUrl: 'http://localhost:8000/soroban/rpc',
       contracts: {
@@ -331,7 +413,7 @@ describe('createCustomConfig', () => {
 
     expect(custom.network).toBe('testnet');
     expect(custom.rpcUrl).toBe('http://localhost:8000/soroban/rpc');
-    expect(custom.contracts.didRegistry).toBe('111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000');
+    expect(custom.contracts.didRegistry).toBe(VALID_CONTRACT_ID);
     expect(custom.contracts.credentialIssuer).toBe(DEFAULT_CONFIGS.testnet.contracts.credentialIssuer);
   });
 
@@ -371,7 +453,7 @@ describe('ConfigBuilder', () => {
   });
 
   it('should allow overriding contract addresses', () => {
-    const newAddr = 'aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999';
+    const newAddr = VALID_CONTRACT_ID;
     const config = new ConfigBuilder('testnet')
       .withContract('didRegistry', newAddr)
       .withContract('credentialIssuer', newAddr)
@@ -418,7 +500,7 @@ describe('ConfigBuilder', () => {
     const config = new ConfigBuilder('testnet')
       .withRpcUrl('http://a.com')
       .withHorizonUrl('http://b.com')
-      .withContract('didRegistry', 'aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999')
+      .withContract('didRegistry', VALID_CONTRACT_ID)
       .build(false);
 
     expect(config.rpcUrl).toBe('http://a.com');

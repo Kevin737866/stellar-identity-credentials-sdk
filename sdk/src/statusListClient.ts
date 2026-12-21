@@ -28,6 +28,77 @@ function encodeStr(value: string): Uint8Array {
   return encoder.encode(value);
 }
 
+/**
+ * Build the `ScVal` argument list for `create_status_list`.
+ * Exported so contract-boundary tests can validate the encoded types
+ * against the contract's declared parameters.
+ */
+export function encodeCreateStatusListArgs(
+  admin: string,
+  listId: string,
+  size: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(size, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `update_status_list_entry`.
+ */
+export function encodeUpdateStatusListEntryArgs(
+  admin: string,
+  listId: string,
+  index: number,
+  revoked: boolean,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(index, { type: 'u32' }),
+    nativeToScVal(revoked, { type: 'bool' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `check_status_list_entry`.
+ */
+export function encodeCheckStatusListArgs(
+  listId: string,
+  index: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(index, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `expand_status_list`.
+ */
+export function encodeExpandStatusListArgs(
+  admin: string,
+  listId: string,
+  minSize: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(minSize, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `get_metadata`.
+ */
+export function encodeGetMetadataArgs(
+  listId: string,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [nativeToScVal(encodeStr(listId), { type: 'bytes' })];
+}
+
 export interface StatusListMetadata {
   id: string;
   issuer: string;
@@ -65,11 +136,7 @@ export class StatusListClient {
     this.logger.info(`Creating status list: ${listId} with size ${size}`);
 
     const account = await this.rpc.getAccount(admin.publicKey());
-    const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
-      nativeToScVal(encodeStr(listId)),
-      nativeToScVal(size, { type: 'u32' }),
-    ];
+    const args = encodeCreateStatusListArgs(admin.publicKey(), listId, size);
 
     const transaction = new TransactionBuilder(account, {
       fee: this.config.fee ?? '100',
@@ -105,12 +172,12 @@ export class StatusListClient {
     this.logger.info(`Updating status list entry: ${listId}[${index}] = ${revoked}`);
 
     const account = await this.rpc.getAccount(admin.publicKey());
-    const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
-      nativeToScVal(encodeStr(listId)),
-      nativeToScVal(index, { type: 'u32' }),
-      nativeToScVal(revoked),
-    ];
+    const args = encodeUpdateStatusListEntryArgs(
+      admin.publicKey(),
+      listId,
+      index,
+      revoked,
+    );
 
     const transaction = new TransactionBuilder(account, {
       fee: this.config.fee ?? '100',
@@ -142,10 +209,7 @@ export class StatusListClient {
   ): Promise<boolean> {
     this.logger.debug(`Checking status list: ${listId}[${index}]`);
 
-    const args = [
-      nativeToScVal(encodeStr(listId)),
-      nativeToScVal(index, { type: 'u32' }),
-    ];
+    const args = encodeCheckStatusListArgs(listId, index);
 
     const result = await this.rpc.simulateTransaction(
       // @ts-expect-error - simulateTransaction accepts a partial tx
@@ -184,11 +248,7 @@ export class StatusListClient {
     this.logger.info(`Expanding status list: ${listId} to at least ${minSize}`);
 
     const account = await this.rpc.getAccount(admin.publicKey());
-    const args = [
-      nativeToScVal(new Address(admin.publicKey()).toScVal()),
-      nativeToScVal(encodeStr(listId)),
-      nativeToScVal(minSize, { type: 'u32' }),
-    ];
+    const args = encodeExpandStatusListArgs(admin.publicKey(), listId, minSize);
 
     const transaction = new TransactionBuilder(account, {
       fee: this.config.fee ?? '100',
@@ -217,7 +277,7 @@ export class StatusListClient {
    * @param listId - Status list identifier
    */
   async getMetadata(listId: string): Promise<StatusListMetadata> {
-    const args = [nativeToScVal(encodeStr(listId))];
+    const args = encodeGetMetadataArgs(listId);
 
     const result = await this.rpc.simulateTransaction(
       // @ts-expect-error - simulateTransaction accepts a partial tx

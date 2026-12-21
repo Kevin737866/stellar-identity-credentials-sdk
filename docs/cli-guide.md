@@ -7,9 +7,6 @@ The interactive CLI tool lets developers deploy, manage, and interact with all S
 ```bash
 # Install dependencies (only needed once)
 npm install
-
-# Install ts-node for running the CLI directly
-npm install --save-dev ts-node@10.9.2
 ```
 
 ## Running the CLI
@@ -23,9 +20,6 @@ npm run cli:demo
 
 # Show help and documentation
 npm run cli:help
-
-# Run the original example demo
-npm run example:cli-demo
 ```
 
 ## Command Overview
@@ -263,9 +257,9 @@ Either run the **Contract Deployment Wizard** or manually set addresses via **Co
 Check **Configuration → Check RPC health**. Verify your internet connection and the selected RPC URL.
 
 ### Running without ts-node
-If `ts-node` is not installed, add it first:
+The CLI scripts run through `ts-node`, which is installed as a dev dependency by `npm install`. If you have pruned dev dependencies (for example with `npm install --omit=dev`), reinstall them before running the CLI:
 ```bash
-npm install --save-dev ts-node@10.9.2
+npm install
 ```
 
 ---

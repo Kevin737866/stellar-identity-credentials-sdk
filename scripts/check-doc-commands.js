@@ -32,6 +32,7 @@ const docFiles = fs
   .map((f) => path.join('docs', f));
 
 if (fs.existsSync(path.join(root, 'README.md'))) docFiles.push('README.md');
+if (fs.existsSync(path.join(root, 'CONTRIBUTING.md'))) docFiles.push('CONTRIBUTING.md');
 if (fs.existsSync(path.join(root, 'GUIDE.md'))) docFiles.push('GUIDE.md');
 
 const CMD_RE = /npm run ([a-z][a-z0-9:_-]*)/g;
