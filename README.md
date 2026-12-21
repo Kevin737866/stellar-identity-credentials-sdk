@@ -507,8 +507,14 @@ class CredentialClient {
   async verifyCredential(credentialId: string): Promise<CredentialVerificationResult>
   async revokeCredential(issuer: Keypair, credentialId: string, reason?: string): Promise<void>
   async getCredential(credentialId: string): Promise<VerifiableCredential>
-  async createPresentation(credentials: VerifiableCredential[], holder: Keypair): Promise<any>
-  async verifyPresentation(presentation: any): Promise<boolean>
+  async createPresentation(
+    credentials: VerifiableCredential[],
+    holderKeypair: Keypair,
+    domain?: string,
+    challenge?: string,
+    policy?: MinimalDisclosurePolicy
+  ): Promise<Record<string, unknown>>
+  async verifyPresentation(presentation: Record<string, unknown>): Promise<boolean>
 }
 ```
 
