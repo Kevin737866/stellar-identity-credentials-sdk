@@ -74,15 +74,29 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
+          target: wasm32-unknown-unknown
       - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin
+        run: cargo install cargo-tarpaulin --locked
       - name: Run coverage
-        run: cargo tarpaulin --out Xml --fail-under 80
+        # Measurement scope: only the modules declared in src/lib.rs are measured.
+        # Test modules (#[cfg(test)]) and undeclared files are excluded from the
+        # denominator. The overall threshold is set from the measured baseline;
+        # security-critical modules have documented per-module minimums enforced
+        # by scripts/check-rust-coverage.py.
+        run: |
+          cargo tarpaulin --target wasm32-unknown-unknown --out Xml --out Json \
+            --fail-under 80 --exclude-files 'tests/*' --exclude-files 'src/**/tests.rs'
+      - name: Enforce per-module coverage minimums
+        run: python3 scripts/check-rust-coverage.py cobertura.json
       - name: Upload coverage report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rust-coverage
-          path: cobertura.xml
+          path: |
+            cobertura.xml
+            cobertura.json
+=======
 
   coverage-ts:
     runs-on: ubuntu-latest
@@ -100,6 +114,18 @@ jobs:
         with:
           name: ts-coverage
           path: coverage/
+
+  property-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Run bounded property tests (reputation scoring invariants)
+        env:
+          PROPTEST_CASES: 256
+        run: cargo test --test property_reputation_score
 
   complexity-check:
     runs-on: ubuntu-latest

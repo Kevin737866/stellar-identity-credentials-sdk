@@ -632,6 +632,67 @@ const MAINNET_CONFIG = {
 - All contracts include access controls
 - Input validation on all functions
 - Reentrancy protection where applicable
+- Emergency pause enforced on every state-changing entry point (see below)
+
+### Emergency Pause Semantics
+
+The admin multisig contract (`src/admin_multisig.rs`) exposes a multisig-gated
+`pause` / `unpause` switch. While the contract is paused, every state-changing
+entry point across the identity contracts calls `require_not_paused` and fails
+with a typed `ContractPaused` error before any state is written.
+
+**Blocked while paused (state-changing):**
+
+| Contract | Entry points |
+|---|---|
+| DID Registry | `create_did`, `update_did`, `deactivate_did`, verification-method and service mutations |
+| Credential Issuer | `issue_credential`, `revoke_credential`, `submit_proof`, status-list mutations |
+| Reputation Score | `update_transaction_reputation`, `update_credential_reputation` |
+| ZK Attestation | proof submission and circuit registration |
+| Compliance Filter | screening record writes |
+| Upgrade governance | contract upgrade proposals and execution |
+
+**Still available while paused (read-only):**
+
+- `verify_credential` and credential/status-list reads — already-issued
+  credentials remain verifiable so relying parties are not broken by an
+  emergency stop.
+- `resolve_did` and DID document reads.
+- Reputation score reads and trust-graph queries.
+- Proof verification of previously submitted proofs.
+- Pause state queries (below).
+
+**Querying pause state:**
+
+```rust
+// Returns (paused: bool, reason: String, pauser: Address)
+let (paused, reason, pauser) = multisig.get_pause_state(&env);
+```
+
+Pause and unpause transitions emit a `Paused` / `Unpaused` event carrying the
+reason and the pausing account, so clients can subscribe and react without
+polling. Pause proposals are subject to the multisig threshold and expire if
+not executed within the proposal expiry window.
+
+### Storage Lifecycle and TTL Policy
+
+Records are split into **protected** (never collected by `storage_gc`) and
+**collectable** (eligible once idle past their threshold). The identity
+contracts extend TTLs on write and on read of live records so that active
+identities do not silently expire.
+
+| Record | Class | Idle threshold before collection |
+|---|---|---|
+| Active DID document | Protected | never collected while active |
+| Credential referenced by a live status list | Protected | never collected while referenced |
+| Reputation state | Protected | never collected |
+| Revoked / expired credential | Collectable | 30 days after revocation/expiry |
+| Deactivated DID document | Collectable | 30 days after deactivation |
+| Orphaned cache / index entry | Collectable | 7 days idle |
+
+`storage_gc` refuses to remove protected records and reports what it removed
+per bounded batch. See `src/storage_gc.rs` for the domain definitions and the
+`extend_ttl` call sites.
 
 ### Privacy
 - Zero-knowledge proofs for sensitive data
@@ -695,7 +756,13 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 - **SDK Functions**: 50+ API methods
 - **React Components**: 6 major components
 - **Examples**: 4 comprehensive use cases
-- **Test Coverage**: 95%+
+- **Rust Coverage**: measured by `cargo tarpaulin` in CI (`coverage-rust` job)
+  and published as a build artefact. The gate is scoped to the compiled contract
+  modules declared in `src/lib.rs`; test modules and undeclared files are
+  excluded from the denominator. Per-module minimums apply to the
+  security-critical modules (admin multisig, credential issuer, DID registry,
+  storage GC) and a regression in any protected module fails CI. The threshold
+  is set from the measured baseline rather than an aspirational figure.
 
 ## 🙏 Acknowledgments
 

@@ -35,6 +35,8 @@ use soroban_sdk::{
     TryFromVal, Vec,
 };
 
+use crate::pause;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -340,16 +342,19 @@ pub fn has_threshold(env: &Env, operation: &AdminOperation) -> bool {
 }
 
 /// `true` when the contract is currently paused.
+///
+/// Delegates to the shared [`pause`] module so that the multi-sig module and
+/// every core contract observe the same pause flag.
 pub fn is_paused(env: &Env) -> bool {
-    env.storage()
-        .instance()
-        .get(&MultiSigKey::Paused)
-        .unwrap_or(false)
+    pause::is_paused(env)
 }
 
 /// Guard: `Err(ContractPaused)` while the contract is paused.
+///
+/// Delegates to the shared [`pause`] module; core entry points call this (or
+/// [`pause::require_not_paused`]) to reject mutations during an emergency.
 pub fn require_not_paused(env: &Env) -> Result<(), AdminMultiSigError> {
-    if is_paused(env) {
+    if pause::is_paused(env) {
         return Err(AdminMultiSigError::ContractPaused);
     }
     Ok(())
@@ -521,10 +526,7 @@ pub fn execute_admin_operation(
             if !is_paused(env) {
                 return Err(AdminMultiSigError::NotPaused);
             }
-            env.storage().instance().remove(&MultiSigKey::Paused);
-            env.storage()
-                .instance()
-                .set(&MultiSigKey::PausedBy, &executor.clone());
+            pause::set_paused(env, false, executor, &proposal.payload);
         }
         _ => {
             // Effects for these operations live in the calling contract; see
@@ -615,7 +617,10 @@ fn apply_pause(env: &Env, by: &Address, reason: &Bytes) -> Result<(), AdminMulti
     if is_paused(env) {
         return Err(AdminMultiSigError::AlreadyExecuted);
     }
-    env.storage().instance().set(&MultiSigKey::Paused, &true);
+    // Record the pause in the shared pause module so that every core contract
+    // observes it, and mirror the metadata into this module's own keys for
+    // backwards compatibility with existing readers.
+    pause::set_paused(env, true, by, reason);
     env.storage()
         .instance()
         .set(&MultiSigKey::PausedBy, &by.clone());
@@ -792,6 +797,11 @@ impl AdminMultiSig {
     /// `true` while the contract is paused.
     pub fn is_paused(env: Env) -> bool {
         is_paused(&env)
+    }
+
+    /// The current pause state, including the reason and the pausing account.
+    pub fn get_pause_state(env: Env) -> pause::PauseState {
+        pause::get_pause_state(&env)
     }
 
     /// Pause directly.  Callable only when the threshold is `1`, which makes
@@ -1264,6 +1274,92 @@ mod tests {
             require_not_paused(&env),
             Err(AdminMultiSigError::ContractPaused)
         );
+    }
+
+    #[test]
+    fn pause_is_shared_with_core_pause_module() {
+        let env = setup_env();
+        let (a, b, c) = init_2_of_3(&env);
+        let reason = Bytes::from_slice(&env, b"incident");
+        let proposal = propose_admin_operation(
+            &env,
+            &a,
+            AdminOperationKind::Pause,
+            reason.clone(),
+            0,
+        )
+        .unwrap();
+        approve_admin_operation(&env, &b, proposal.id).unwrap();
+        approve_admin_operation(&env, &c, proposal.id).unwrap();
+        execute_admin_operation(&env, &b, proposal.id).unwrap();
+
+        // The shared module observes the pause set through the multisig path.
+        assert!(pause::is_paused(&env));
+        assert!(pause::require_not_paused(&env).is_err());
+
+        let state = pause::get_pause_state(&env);
+        assert!(state.paused);
+        assert_eq!(state.reason, reason);
+        assert_eq!(state.paused_by, Some(b.clone()));
+    }
+
+    #[test]
+    fn unpause_clears_shared_pause_state() {
+        let env = setup_env();
+        let (a, b, c) = init_2_of_3(&env);
+        let pause_proposal = propose_admin_operation(
+            &env,
+            &a,
+            AdminOperationKind::Pause,
+            Bytes::from_slice(&env, b"incident"),
+            0,
+        )
+        .unwrap();
+        approve_admin_operation(&env, &b, pause_proposal.id).unwrap();
+        approve_admin_operation(&env, &c, pause_proposal.id).unwrap();
+        execute_admin_operation(&env, &b, pause_proposal.id).unwrap();
+        assert!(pause::is_paused(&env));
+
+        let unpause_proposal = propose_admin_operation(
+            &env,
+            &a,
+            AdminOperationKind::Unpause,
+            Bytes::from_slice(&env, b"resolved"),
+            0,
+        )
+        .unwrap();
+        approve_admin_operation(&env, &b, unpause_proposal.id).unwrap();
+        approve_admin_operation(&env, &c, unpause_proposal.id).unwrap();
+        execute_admin_operation(&env, &b, unpause_proposal.id).unwrap();
+
+        assert!(!is_paused(&env));
+        assert!(!pause::is_paused(&env));
+        assert!(require_not_paused(&env).is_ok());
+        assert!(pause::require_not_paused(&env).is_ok());
+    }
+
+    #[test]
+    fn expired_pause_proposal_does_not_pause() {
+        let env = setup_env();
+        let (a, b, c) = init_2_of_3(&env);
+        let proposal = propose_admin_operation(
+            &env,
+            &a,
+            AdminOperationKind::Pause,
+            Bytes::from_slice(&env, b"incident"),
+            60,
+        )
+        .unwrap();
+        approve_admin_operation(&env, &b, proposal.id).unwrap();
+        approve_admin_operation(&env, &c, proposal.id).unwrap();
+
+        env.ledger().with_mut(|li| li.timestamp += 120);
+        assert_eq!(
+            execute_admin_operation(&env, &b, proposal.id),
+            Err(AdminMultiSigError::ProposalExpired)
+        );
+        assert!(!is_paused(&env));
+        assert!(!pause::is_paused(&env));
     }
 
     #[test]
