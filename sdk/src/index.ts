@@ -241,8 +241,12 @@ export {
   isContractError,
   isCacheError,
   isRetryError,
+  // Contract return-value decoding failures (#502)
+  ContractDecodeError,
+  isContractDecodeError,
 } from './errors';
 export type { ErrorClass, SerializedStellarError } from './errors';
+export type { ContractDecodeErrorDetails } from './errors';
 
 export {
   withRetry,

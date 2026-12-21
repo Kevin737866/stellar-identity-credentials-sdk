@@ -79,5 +79,31 @@ jobs:
           echo "UI dist:"
           du -sh ui/dist/ 2>/dev/null || echo "UI dist not found"
 
+      - name: Check declared dependencies are imported
+        # Fails if a runtime dependency in package.json is never imported by
+        # shipped code and is not listed (with a justification) in the
+        # allow-list inside the script.
+        run: node scripts/check-deps.js
+
+      - name: Pack and inspect published dependencies
+        # Verifies the tarball that would be published declares only the
+        # expected runtime dependencies (no types-only packages, no unused ones).
+        run: |
+          npm pack --json > pack.json
+          node -e "
+            const fs = require('fs');
+            const pack = JSON.parse(fs.readFileSync('pack.json', 'utf8'))[0];
+            const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const declared = Object.keys(manifest.dependencies || {}).sort();
+            const typesOnly = declared.filter((d) => d.startsWith('@types/'));
+            if (typesOnly.length) {
+              console.error('Types-only packages must be in devDependencies: ' + typesOnly.join(', '));
+              process.exit(1);
+            }
+            console.log('Tarball: ' + pack.filename);
+            console.log('Runtime dependencies: ' + (declared.join(', ') || '(none)'));
+          "
+          rm -f pack.json
+
       - name: NPM dry-run publish
         run: npm publish --dry-run

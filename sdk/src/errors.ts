@@ -138,6 +138,7 @@ export enum ErrorCode {
   ContractCallFailed       = 10002,
   ContractUnexpectedResult = 10003,
   ContractCallReverted     = 10004,
+  ContractDecodeMismatch   = 10005,
 
   // ── Cache errors (11xxx) ─────────────────────────────────────────────────
   CacheBackendUnavailable = 11001,
@@ -252,6 +253,7 @@ export const RECOVERY_HINTS: Record<ErrorCode, string> = {
   [ErrorCode.ContractCallFailed]: 'The contract call failed. Simulate the transaction to read the exact reason before retrying.',
   [ErrorCode.ContractUnexpectedResult]: 'The contract returned a value of an unexpected type. This usually means the deployed contract ABI differs from the one this SDK version expects; check the contract version.',
   [ErrorCode.ContractCallReverted]: 'The contract call reverted. Re-simulate to obtain the revert reason; retrying unchanged will fail the same way.',
+  [ErrorCode.ContractDecodeMismatch]: 'The contract returned a value whose shape does not match the struct layout this SDK version expects (wrong field count, order or type). Check that the deployed contract version matches the SDK version; inspect `details.entryPoint`, `details.expectedFields` and `details.actualFields`.',
 
   // Cache
   [ErrorCode.CacheBackendUnavailable]: 'The cache backend is unavailable, so caching is bypassed. This is non-fatal: the SDK falls back to direct network reads.',
@@ -370,6 +372,7 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   [ErrorCode.ContractCallFailed]:       { errorClass: 'contract',   retryable: false },
   [ErrorCode.ContractUnexpectedResult]: { errorClass: 'contract',   retryable: false },
   [ErrorCode.ContractCallReverted]:     { errorClass: 'contract',   retryable: false },
+  [ErrorCode.ContractDecodeMismatch]:   { errorClass: 'contract',   retryable: false },
 
   // Cache — a cache problem should never fail the caller's identity flow,
   // so these are classified as retryable and non-auth so the retry engine
@@ -541,6 +544,49 @@ export class ContractError extends StellarIdentityError {
   }
 }
 
+/**
+ * A contract return value could not be decoded into the expected struct shape.
+ *
+ * Raised when a decoded value has the wrong number of fields, a field of the
+ * wrong type, or a field that fails validation (e.g. a malformed address).
+ * Carries the entry point that produced the value plus the expected and actual
+ * field layouts so the mismatch is diagnosable without re-running the call.
+ *
+ * @category Errors
+ */
+export class ContractDecodeError extends StellarIdentityError {
+  /** Contract entry point (e.g. `get_proof`) whose return value failed to decode. */
+  public readonly entryPoint: string;
+  /** Expected field names, in order, for the decoded struct. */
+  public readonly expectedFields: readonly string[];
+  /** Field names actually observed, when the value could be inspected. */
+  public readonly actualFields: readonly string[];
+
+  constructor(
+    entryPoint: string,
+    message: string,
+    options?: {
+      expectedFields?: readonly string[];
+      actualFields?: readonly string[];
+      details?: Record<string, unknown>;
+    },
+  ) {
+    const expectedFields = options?.expectedFields ?? [];
+    const actualFields = options?.actualFields ?? [];
+    super(ErrorCode.ContractDecodeMismatch, message, {
+      ...(options?.details ?? {}),
+      entryPoint,
+      expectedFields: [...expectedFields],
+      actualFields: [...actualFields],
+    });
+    this.name = 'ContractDecodeError';
+    this.entryPoint = entryPoint;
+    this.expectedFields = expectedFields;
+    this.actualFields = actualFields;
+    Object.setPrototypeOf(this, ContractDecodeError.prototype);
+  }
+}
+
 /** The cache layer failed. Non-fatal — the SDK falls back to a direct read. @category Errors */
 export class CacheError extends StellarIdentityError {
   constructor(code: ErrorCode, message?: string, details?: Record<string, unknown>) {
@@ -638,6 +684,7 @@ const ERROR_CLASS_BY_NAME: Record<string, typeof StellarIdentityError> = {
   ValidationError,
   RateLimitError,
   ContractError,
+  ContractDecodeError,
   CacheError,
   RetryError,
 };
@@ -949,6 +996,10 @@ export function isContractError(e: unknown): e is ContractError {
   return e instanceof ContractError;
 }
 /** @category Errors */
+export function isContractDecodeError(e: unknown): e is ContractDecodeError {
+  return e instanceof ContractDecodeError;
+}
+/** @category Errors */
 export function isCacheError(e: unknown): e is CacheError {
   return e instanceof CacheError;
 }
@@ -996,5 +1047,32 @@ export function invalidDID(did: string): ValidationError {
     ErrorCode.ValidationInvalidDID,
     `Invalid DID: "${did}". Expected format "did:stellar:<G...address>".`,
     { did },
+  );
+}
+
+/**
+ * Build a {@link ContractDecodeError} for a contract return value whose shape
+ * does not match the expected struct layout.
+ *
+ * @param entryPoint     Contract entry point that produced the value.
+ * @param expectedFields Field names expected, in order.
+ * @param actualFields   Field names observed (may be empty if the value could
+ *                       not be inspected, e.g. it was not an array).
+ * @param reason         Optional human-readable explanation of the mismatch.
+ */
+export function contractDecodeMismatch(
+  entryPoint: string,
+  expectedFields: readonly string[],
+  actualFields: readonly string[],
+  reason?: string,
+): ContractDecodeError {
+  const detail =
+    reason ??
+    `expected ${expectedFields.length} field(s) [${expectedFields.join(', ')}] ` +
+      `but got ${actualFields.length} field(s) [${actualFields.join(', ')}]`;
+  return new ContractDecodeError(
+    entryPoint,
+    `Failed to decode return value of "${entryPoint}": ${detail}.`,
+    { expectedFields, actualFields },
   );
 }

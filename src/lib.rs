@@ -245,6 +245,28 @@ pub fn clamp_page_size(page_size: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // Storage key namespacing (#58) — avoids collisions across contracts
 // ---------------------------------------------------------------------------
+//
+// Storage layout (instance storage of `StellarIdentity`):
+//
+// The `initialize` entry point writes the address of each sub-contract under a
+// short `Symbol` key, while the getters read them back under the `StorageKey`
+// enum variant. Both encodings must stay in lockstep: renaming a variant or a
+// symbol silently orphans the stored address (the getter returns `None`).
+//
+//   Symbol key            | StorageKey variant      | Getter
+//   ----------------------+-------------------------+--------------------------------
+//   "did_registry"        | DidRegistry             | get_did_registry_address
+//   "credential_issuer"   | CredentialIssuer        | get_credential_issuer_address
+//   "schema_registry"     | SchemaRegistry          | get_schema_registry_address
+//   "reputation_score"    | ReputationScore         | get_reputation_score_address
+//   "zk_attestation"      | ZkAttestation           | get_zk_attestation_address
+//   "compliance_filter"   | ComplianceFilter        | get_compliance_filter_address
+//
+// `PresentationManager` is reserved for the presentation manager address and is
+// not written by `initialize` (no presentation manager argument yet).
+//
+// Any change to this table must be accompanied by an upgrade test proving that
+// pre-existing records remain readable (see `upgrade_storage_layout_tests`).
 
 #[contracttype]
 #[derive(Clone)]
@@ -359,5 +381,96 @@ impl StellarIdentity {
 
     pub fn get_compliance_filter_address(env: Env) -> Option<Address> {
         env.storage().instance().get(&StorageKey::ComplianceFilter)
+    }
+}
+
+#[cfg(test)]
+mod storage_layout_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    /// Every address written by `initialize` must be readable by its getter.
+    /// This catches a renamed `StorageKey` variant or `Symbol` key, which would
+    /// otherwise silently orphan the stored address.
+    #[test]
+    fn initialize_keys_are_readable_by_getters() {
+        let env = Env::default();
+        let contract_id = env.register(StellarIdentity, ());
+        let client = StellarIdentityClient::new(&env, &contract_id);
+
+        let did_registry = Address::generate(&env);
+        let credential_issuer = Address::generate(&env);
+        let schema_registry = Address::generate(&env);
+        let presentation_manager = Address::generate(&env);
+        let reputation_score = Address::generate(&env);
+        let zk_attestation = Address::generate(&env);
+        let compliance_filter = Address::generate(&env);
+
+        client.initialize(
+            &did_registry,
+            &credential_issuer,
+            &schema_registry,
+            &presentation_manager,
+            &reputation_score,
+            &zk_attestation,
+            &compliance_filter,
+        );
+
+        assert_eq!(client.get_did_registry_address(), Some(did_registry));
+        assert_eq!(
+            client.get_credential_issuer_address(),
+            Some(credential_issuer)
+        );
+        assert_eq!(client.get_schema_registry_address(), Some(schema_registry));
+        assert_eq!(
+            client.get_reputation_score_address(),
+            Some(reputation_score)
+        );
+        assert_eq!(client.get_zk_attestation_address(), Some(zk_attestation));
+        assert_eq!(
+            client.get_compliance_filter_address(),
+            Some(compliance_filter)
+        );
+    }
+
+    /// The `Symbol` keys written by `initialize` must match the `StorageKey`
+    /// variants read by the getters. A mismatch here is exactly the failure mode
+    /// that a key rename introduces.
+    #[test]
+    fn symbol_keys_match_storage_key_variants() {
+        let env = Env::default();
+        let contract_id = env.register(StellarIdentity, ());
+        let client = StellarIdentityClient::new(&env, &contract_id);
+
+        let addr = Address::generate(&env);
+        client.initialize(&addr, &addr, &addr, &addr, &addr, &addr, &addr);
+
+        env.as_contract(&contract_id, || {
+            let instance = env.storage().instance();
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "did_registry")),
+                instance.get::<_, Address>(&StorageKey::DidRegistry)
+            );
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "credential_issuer")),
+                instance.get::<_, Address>(&StorageKey::CredentialIssuer)
+            );
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "schema_registry")),
+                instance.get::<_, Address>(&StorageKey::SchemaRegistry)
+            );
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "reputation_score")),
+                instance.get::<_, Address>(&StorageKey::ReputationScore)
+            );
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "zk_attestation")),
+                instance.get::<_, Address>(&StorageKey::ZkAttestation)
+            );
+            assert_eq!(
+                instance.get::<_, Address>(&Symbol::new(&env, "compliance_filter")),
+                instance.get::<_, Address>(&StorageKey::ComplianceFilter)
+            );
+        });
     }
 }

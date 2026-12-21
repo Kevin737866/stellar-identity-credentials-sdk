@@ -33,6 +33,22 @@ const BITS_PER_WORD: u32 = 8;
 // Storage keys
 // ---------------------------------------------------------------------------
 
+/// Storage layout for [`BitstringStatusList`].
+///
+/// All entries live in **persistent** storage.  The key space is:
+///
+/// | Key                    | Value type         | Meaning                                   |
+/// |------------------------|--------------------|-------------------------------------------|
+/// | `SlKey::List(id)`      | `Bytes`            | Packed bitstring, `ceil(size / 8)` bytes. |
+/// | `SlKey::Meta(id)`      | `StatusListMeta`   | Size, issuer, counters, timestamps.       |
+/// | `SlKey::IssuerLists(a)`| `Vec<Bytes>`       | List ids created by issuer `a`.           |
+/// | `SlKey::ListIndex`     | `Vec<Bytes>`       | Global index of every list id.            |
+///
+/// **Compatibility contract:** the variant names and their order above are
+/// part of the on-chain storage layout.  Renaming or reordering a variant
+/// changes the derived `Symbol` discriminator and orphans existing data.
+/// Any such change requires a migration entry point; see
+/// `src/contract_upgrade.rs` and the upgrade tests in this module.
 #[contracttype]
 #[derive(Clone)]
 enum SlKey {
@@ -764,5 +780,66 @@ mod tests {
     #[test]
     fn default_max_is_100000() {
         assert_eq!(MAX_STATUS_LIST_SIZE, 100_000);
+    }
+
+    /// Upgrade test: state written before a WASM upgrade must remain readable
+    /// with identical semantics afterwards.
+    ///
+    /// The test registers the contract, writes a status list with revoked
+    /// entries, then replaces the contract code via
+    /// `update_current_contract_wasm` and re-reads every record.
+    #[test]
+    fn state_survives_wasm_upgrade() {
+        use soroban_sdk::testutils::ContractInfo;
+
+        let env = setup_env();
+        let contract_id = env.register(BitstringStatusList, ());
+        let client = BitstringStatusListClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let list_id = Bytes::from_slice(&env, b"upgrade-list-001");
+        client.create_status_list(&admin, &list_id, &1024);
+
+        // Write a representative set of revocation entries.
+        for i in [0u32, 5, 42, 511, 1023] {
+            client.set_status(&admin, &list_id, &i, &true);
+        }
+
+        let meta_before = client.get_metadata(&list_id).unwrap();
+        let encoded_before = client.get_encoded_list(&list_id).unwrap();
+
+        // Simulate a contract upgrade by swapping in the current WASM build.
+        let wasm_hash = env.deployer().upload_contract_wasm(BitstringStatusList::wasm());
+        env.deployer()
+            .update_current_contract_wasm(&contract_id, &wasm_hash);
+
+        // Re-read state through a fresh client after the upgrade.
+        let client = BitstringStatusListClient::new(&env, &contract_id);
+
+        let meta_after = client.get_metadata(&list_id).unwrap();
+        assert_eq!(meta_after, meta_before);
+        assert_eq!(meta_after.size, 1024);
+        assert_eq!(meta_after.revoked_count, 5);
+        assert!(meta_after.active);
+
+        let encoded_after = client.get_encoded_list(&list_id).unwrap();
+        assert_eq!(encoded_after, encoded_before);
+
+        for i in [0u32, 5, 42, 511, 1023] {
+            assert!(client.get_status(&list_id, &i));
+        }
+        for i in [1u32, 6, 43, 512, 1022] {
+            assert!(!client.get_status(&list_id, &i));
+        }
+
+        // Indexes must survive too.
+        let issuer_lists = client.get_issuer_lists(&admin);
+        assert_eq!(issuer_lists.len(), 1);
+        assert_eq!(issuer_lists.get(0).unwrap(), list_id);
+
+        // The upgraded contract must still accept writes.
+        client.set_status(&admin, &list_id, &7, &true);
+        assert!(client.get_status(&list_id, &7));
+        assert_eq!(client.get_metadata(&list_id).unwrap().revoked_count, 6);
     }
 }

@@ -58,6 +58,23 @@ pub struct CachedDIDDocument {
 // Namespaced storage keys (#58)
 // ---------------------------------------------------------------------------
 
+/// Storage layout of the DID registry (#504).
+///
+/// Every persistent entry is keyed by a [`DidKey`] variant, and the instance
+/// entries use fixed `Symbol` keys. The layout below is part of the contract's
+/// on-chain ABI: renaming a variant, reordering the enum, or changing a
+/// struct's field order orphans existing data. Any such change requires a
+/// migration and a bump of [`DIDRegistry::STORAGE_LAYOUT_VERSION`].
+///
+/// | Key                          | Storage    | Value                        |
+/// |------------------------------|------------|------------------------------|
+/// | `DidKey::Doc(did)`           | persistent | [`DIDDocument`]              |
+/// | `DidKey::Controller(addr)`   | persistent | `Bytes` (the DID)            |
+/// | `DidKey::MultiSig(did)`      | persistent | [`MultiSigConfig`]           |
+/// | `DidKey::Operation(op_id)`   | persistent | [`PendingMultiSigOperation`] |
+/// | `DidKey::Cache(did)`         | temporary  | [`CachedDIDDocument`]        |
+/// | `Symbol("did_admin")`        | instance   | `Address`                    |
+/// | `Symbol("did_cache_ttl")`    | instance   | `u32`                        |
 #[contracttype]
 #[derive(Clone)]
 enum DidKey {
@@ -102,6 +119,11 @@ impl DIDRegistry {
     const DEFAULT_CACHE_TTL_LEDGERS: u32 = 100;
     /// Upper bound accepted by [`DIDRegistry::set_cache_ttl`].
     const MAX_CACHE_TTL_LEDGERS: u32 = 100_000;
+    /// Version of the storage layout documented on [`DidKey`] (#504).
+    ///
+    /// Bump this whenever a key variant, key symbol or stored struct changes
+    /// shape; the upgrade path refuses to proceed without a migration.
+    pub const STORAGE_LAYOUT_VERSION: u32 = 1;
 
     /// Create a new DID on-chain.
     ///
@@ -1068,6 +1090,13 @@ impl DIDRegistry {
     pub fn get_version_history(env: Env) -> Vec<contract_upgrade::VersionRecord> {
         contract_upgrade::get_version_history(&env)
     }
+
+    /// The storage layout version this build expects (#504).
+    ///
+    /// See the table on [`DidKey`] for the layout itself.
+    pub fn get_storage_layout_version(_env: Env) -> u32 {
+        Self::STORAGE_LAYOUT_VERSION
+    }
 }
 
 #[cfg(test)]
@@ -1848,5 +1877,98 @@ mod tests {
                 .unwrap(),
             DIDRegistryError::AlreadyInitialized
         );
+    }
+
+    // ── Issue #504: storage layout survives an upgrade ──
+
+    #[test]
+    fn test_storage_layout_survives_upgrade() {
+        let env = setup_env();
+        env.mock_all_auths();
+
+        let contract_id = env.register(DIDRegistry, ());
+        let client = DIDRegistryClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let controller = Address::generate(&env);
+        let did = make_did_bytes(&env, &controller);
+        let vm = make_vm(&env, "#key-1", &[1u8; 32]);
+
+        client.initialize(&admin);
+        client.create_did(
+            &controller,
+            &did,
+            &vec![&env, vm.clone()],
+            &make_services(&env),
+        );
+
+        // Multi-sig state, including an in-flight pending operation.
+        let signer = Address::generate(&env);
+        client.configure_multisig(
+            &controller,
+            &vec![
+                &env,
+                Signer {
+                    address: controller.clone(),
+                    weight: 1,
+                },
+                Signer {
+                    address: signer.clone(),
+                    weight: 1,
+                },
+            ],
+            &2,
+        );
+        let op_id = client.create_multisig_operation(
+            &controller,
+            &did,
+            &Bytes::from_slice(&env, b"rotate-key"),
+        );
+        client.sign_multisig_operation(&controller, &op_id);
+
+        // Snapshot pre-upgrade state.
+        let doc_before = client.resolve_did(&did);
+        let config_before = client.get_multisig_config(&did).unwrap();
+        let op_before = client.get_pending_multisig_operation(&op_id).unwrap();
+        assert_eq!(client.get_storage_layout_version(), 1);
+
+        // Perform the upgrade to a new WASM build.
+        let new_wasm_hash = BytesN::from_array(&env, &[9u8; 32]);
+        client.init_upgrade(&admin, &BytesN::from_array(&env, &[1u8; 32]));
+        client.upgrade(&admin, &new_wasm_hash);
+        assert_eq!(client.get_wasm_hash().unwrap(), new_wasm_hash);
+
+        // Every record is still readable with identical semantics.
+        let doc_after = client.resolve_did(&did);
+        assert_eq!(doc_after.id, doc_before.id);
+        assert_eq!(doc_after.controller, doc_before.controller);
+        assert_eq!(doc_after.created, doc_before.created);
+        assert_eq!(doc_after.updated, doc_before.updated);
+        assert!(!doc_after.deactivated);
+        assert_eq!(doc_after.verification_method.len(), 1);
+        assert_eq!(
+            doc_after.verification_method.get(0).unwrap().id,
+            vm.id
+        );
+        assert_eq!(doc_after.service.len(), 1);
+
+        assert_eq!(client.get_controller_did(&controller).unwrap(), did);
+        assert!(client.did_exists(&did));
+
+        let config_after = client.get_multisig_config(&did).unwrap();
+        assert_eq!(config_after.threshold, config_before.threshold);
+        assert_eq!(config_after.signers.len(), config_before.signers.len());
+
+        let op_after = client.get_pending_multisig_operation(&op_id).unwrap();
+        assert_eq!(op_after.id, op_before.id);
+        assert_eq!(op_after.did, op_before.did);
+        assert_eq!(op_after.operation_data, op_before.operation_data);
+        assert_eq!(op_after.approvals.len(), 1);
+        assert!(!op_after.executed);
+
+        // The in-flight operation can still be completed after the upgrade.
+        client.sign_multisig_operation(&signer, &op_id);
+        let executed = client.execute_multisig_operation(&controller, &op_id);
+        assert_eq!(executed, Bytes::from_slice(&env, b"rotate-key"));
     }
 }

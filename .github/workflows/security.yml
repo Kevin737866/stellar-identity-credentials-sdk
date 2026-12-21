@@ -74,6 +74,29 @@ jobs:
       - name: Fail on critical npm vulnerabilities
         run: npm audit --audit-level=critical
 
+      - name: Verify declared runtime dependencies are imported
+        run: npm run check:deps
+
+      - name: Pack and inspect published dependency list
+        run: |
+          npm pack --json > pack-report.json
+          TARBALL=$(python3 -c "import json; print(json.load(open('pack-report.json'))[0]['filename'])")
+          echo "Packed tarball: $TARBALL"
+          mkdir -p pack-inspect && tar -xzf "$TARBALL" -C pack-inspect
+          python3 - <<'PY'
+          import json, sys
+          manifest = json.load(open('pack-inspect/package/package.json'))
+          deps = manifest.get('dependencies', {})
+          print('Published runtime dependencies:')
+          for name, version in sorted(deps.items()):
+              print(f'  {name}@{version}')
+          types_only = [n for n in deps if n.startswith('@types/')]
+          if types_only:
+              print(f'ERROR: types-only packages declared as runtime dependencies: {types_only}')
+              sys.exit(1)
+          PY
+          rm -rf pack-inspect "$TARBALL" pack-report.json
+
   codeql:
     name: CodeQL Analysis
     runs-on: ubuntu-latest

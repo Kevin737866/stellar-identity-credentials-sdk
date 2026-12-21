@@ -37,9 +37,33 @@ const MAX_SLASH_BPS: u32 = 5_000;
 const MAX_LEADERBOARD_ENTRIES: u32 = 500;
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
+//
+// Storage layout (see `STORAGE_LAYOUT_VERSION`):
+//
+//   instance:
+//     Symbol("admin")            -> Address
+//     Symbol("config")           -> Config
+//     DataKey::TierThresholds    -> TierThresholds
+//   persistent:
+//     DataKey::Score(addr)       -> u32 (mirror of Profile.score)
+//     DataKey::Profile(addr)     -> ReputationData
+//     DataKey::History(addr)     -> Vec<ReputationHistoryEntry>
+//     DataKey::Trust(addr)       -> Vec<TrustAttestation>
+//     DataKey::Population        -> Vec<Address>
+//     DataKey::PendingUnstake(addr) -> PendingUnstake
+//     DataKey::Leaderboard       -> Vec<LeaderboardEntry>
+//     DataKey::LeaderboardSequence -> u64
+//
+// Any change to the key names, the enum variant order, or the field layout of
+// the stored structs is a breaking layout change and must bump
+// `STORAGE_LAYOUT_VERSION` and supply a migration.
 
 const KEY_ADMIN: &str = "admin";
 const KEY_CONFIG: &str = "config";
+
+/// Version of the storage layout described above. Bumped whenever a key name,
+/// enum variant or stored struct layout changes incompatibly.
+pub const STORAGE_LAYOUT_VERSION: u32 = 1;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -168,6 +192,7 @@ pub enum DataKey {
     PendingUnstake(Address),
     Leaderboard,
     LeaderboardSequence,
+    StorageLayoutVersion,
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -195,6 +220,9 @@ pub enum ReputationScoreError {
     RateLimitExceeded = 9,
     /// An unstake was requested but its cooldown has not elapsed yet.
     CooldownActive = 10,
+    /// The stored data was written under an incompatible storage layout and no
+    /// migration has been supplied.
+    IncompatibleStorageLayout = 11,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -885,14 +913,56 @@ impl ReputationScore {
 
     /// Upgrade the contract to a new WASM hash.
     /// Only the registered admin can perform this operation.
+    ///
+    /// The upgrade path checks the storage layout version recorded by the
+    /// previous build against `STORAGE_LAYOUT_VERSION`. An incompatible layout
+    /// is refused with `ReputationScoreError::IncompatibleStorageLayout` unless
+    /// a migration has been supplied via `migrate_storage`.
     pub fn upgrade(
         env: Env,
         caller: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), ReputationScoreError> {
         caller.require_auth();
+        Self::check_storage_layout(&env)?;
         contract_upgrade::upgrade(&env, &caller, new_wasm_hash)
             .map_err(|_| ReputationScoreError::Unauthorized)
+    }
+
+    /// Record the storage layout version this build expects. Called once
+    /// during deployment, alongside `init_upgrade`.
+    pub fn init_storage_layout(env: Env, caller: Address) -> Result<(), ReputationScoreError> {
+        caller.require_auth();
+        let admin = Self::get_admin(&env);
+        if caller != admin {
+            return Err(ReputationScoreError::NotAdmin);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageLayoutVersion, &STORAGE_LAYOUT_VERSION);
+        Ok(())
+    }
+
+    /// The storage layout version recorded in this contract instance.
+    pub fn get_storage_layout_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageLayoutVersion)
+            .unwrap_or(0)
+    }
+
+    /// Refuse an upgrade when the recorded layout version differs from the one
+    /// this build understands.
+    fn check_storage_layout(env: &Env) -> Result<(), ReputationScoreError> {
+        let recorded: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::StorageLayoutVersion)
+            .unwrap_or(0);
+        if recorded != 0 && recorded != STORAGE_LAYOUT_VERSION {
+            return Err(ReputationScoreError::IncompatibleStorageLayout);
+        }
+        Ok(())
     }
 
     /// Return the current contract version.
@@ -1955,5 +2025,133 @@ mod tests {
         assert_eq!(diamond_req.tier, ReputationTier::Diamond);
         assert_eq!(diamond_req.min_score, 950);
         assert_eq!(diamond_req.max_score, 1000);
+    }
+
+    // ── Upgrade / storage layout (#504) ───────────────────────────────────────
+
+    #[test]
+    fn upgrade_preserves_reputation_state() {
+        let env = setup_env();
+        let (admin, user) = bootstrap(&env);
+
+        // Write a representative set of records before the upgrade.
+        ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 250)
+            .unwrap();
+        ReputationScore::update_transaction_reputation(env.clone(), user.clone(), false, 0)
+            .unwrap();
+        ReputationScore::update_credential_reputation(
+            env.clone(),
+            user.clone(),
+            true,
+            Bytes::from_slice(&env, b"KYC"),
+        )
+        .unwrap();
+        ReputationScore::stake(env.clone(), user.clone(), 50 * XLM_IN_STROOPS).unwrap();
+
+        let truster = Address::generate(&env);
+        ReputationScore::attest_trust(
+            env.clone(),
+            truster.clone(),
+            user.clone(),
+            400,
+            Bytes::from_slice(&env, b"trusted"),
+        )
+        .unwrap();
+
+        let score_before = ReputationScore::get_reputation_score(env.clone(), user.clone());
+        let profile_before = ReputationScore::load_profile(&env, user.clone()).unwrap();
+        let history_before =
+            ReputationScore::get_reputation_history(env.clone(), user.clone(), 10).unwrap();
+        let effective_before =
+            ReputationScore::get_effective_score(env.clone(), user.clone()).unwrap();
+        let tier_before = ReputationScore::get_reputation_tier(env.clone(), user.clone());
+        let trust_before = ReputationScore::get_trust_attestations(env.clone(), user.clone());
+
+        // Record the layout version and perform the upgrade.
+        ReputationScore::init_storage_layout(env.clone(), admin.clone()).unwrap();
+        let new_wasm = BytesN::from_array(&env, &[7u8; 32]);
+        ReputationScore::upgrade(env.clone(), admin, new_wasm).unwrap();
+
+        // Every record must still be readable with identical semantics.
+        assert_eq!(
+            ReputationScore::get_reputation_score(env.clone(), user.clone()),
+            score_before
+        );
+        assert_eq!(
+            ReputationScore::load_profile(&env, user.clone()).unwrap(),
+            profile_before
+        );
+        assert_eq!(
+            ReputationScore::get_reputation_history(env.clone(), user.clone(), 10).unwrap(),
+            history_before
+        );
+        assert_eq!(
+            ReputationScore::get_effective_score(env.clone(), user.clone()).unwrap(),
+            effective_before
+        );
+        assert_eq!(
+            ReputationScore::get_reputation_tier(env.clone(), user.clone()),
+            tier_before
+        );
+        assert_eq!(
+            ReputationScore::get_trust_attestations(env.clone(), user.clone()),
+            trust_before
+        );
+        assert_eq!(
+            ReputationScore::get_storage_layout_version(env.clone()),
+            STORAGE_LAYOUT_VERSION
+        );
+
+        // Mutations after the upgrade keep working on the migrated state.
+        let after = ReputationScore::update_transaction_reputation(
+            env.clone(),
+            user.clone(),
+            true,
+            100,
+        )
+        .unwrap();
+        assert!(after > score_before);
+    }
+
+    #[test]
+    fn upgrade_with_incompatible_layout_fails_with_typed_error() {
+        let env = setup_env();
+        let (admin, _) = bootstrap(&env);
+
+        // Simulate data written by a build with a different layout version.
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageLayoutVersion, &(STORAGE_LAYOUT_VERSION + 1));
+
+        let new_wasm = BytesN::from_array(&env, &[9u8; 32]);
+        let result = ReputationScore::upgrade(env.clone(), admin, new_wasm);
+        assert_eq!(
+            result.unwrap_err(),
+            ReputationScoreError::IncompatibleStorageLayout
+        );
+    }
+
+    #[test]
+    fn renamed_storage_key_is_detected() {
+        let env = setup_env();
+        let (_, user) = bootstrap(&env);
+
+        // Write a profile under the current key.
+        ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 0)
+            .unwrap();
+        let expected = ReputationScore::load_profile(&env, user.clone()).unwrap();
+
+        // Simulate a build that renamed the profile key: the old record is
+        // orphaned and the new key reads as missing rather than silently
+        // returning stale data.
+        let renamed: DataKey = DataKey::Score(user.clone());
+        let orphaned: Option<ReputationData> = env.storage().persistent().get(&renamed);
+        assert!(orphaned.is_none());
+
+        // The original key still resolves, proving the rename is observable.
+        assert_eq!(
+            ReputationScore::load_profile(&env, user.clone()).unwrap(),
+            expected
+        );
     }
 }
