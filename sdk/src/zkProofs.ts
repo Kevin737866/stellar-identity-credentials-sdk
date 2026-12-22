@@ -16,6 +16,9 @@ import {
   ZKCircuit,
   ZKProofOptions,
   ZKVerificationResult,
+  RichVerificationResult,
+  BatchProofVerificationResult,
+  ProofOutcomeKind,
   StellarIdentityConfig,
   TransactionOptions,
   CircuitType,
@@ -29,7 +32,7 @@ import {
   ProofOptions,
   NationalityProofInputs,
 } from './types';
-import { StellarIdentityError, mapContractError } from './errors';
+import { StellarIdentityError, ErrorCode, mapContractError } from './errors';
 
 /**
  * Client for generating and verifying zero-knowledge proofs on Stellar.
@@ -1035,6 +1038,58 @@ export class ZKProofsClient {
     }
   }
 
+  /**
+   * Verify a single proof and return a typed outcome that distinguishes the
+   * failure reason (expired, circuit inactive, nullifier reuse, bad proof, etc.)
+   * from a plain boolean.
+   *
+   * The `valid` field is a boolean projection of `outcome === 'valid'` for
+   * backward-compatible callers.
+   */
+  async verifyProofRich(proofId: string): Promise<RichVerificationResult> {
+    try {
+      const retval = await this.simulateRead('verify_proof_rich', [
+        nativeToScVal(new TextEncoder().encode(proofId), { type: 'bytes' }),
+      ]);
+      const native = scValToNative(retval) as { proof_id: Uint8Array; outcome: string; valid: boolean };
+      return {
+        proofId: new TextDecoder().decode(native.proof_id),
+        outcome: this.mapProofOutcome(native.outcome),
+        valid: native.valid,
+        verifiedAt: Date.now(),
+      };
+    } catch (error) {
+      // Surface the error kind as a not_found / circuit_inactive outcome
+      // rather than re-throwing, so the batch path always returns a full row.
+      const kind = this.classifyError(error);
+      return { proofId, outcome: kind, valid: false, verifiedAt: Date.now() };
+    }
+  }
+
+  /**
+   * Verify a batch of proofs and return a per-proof typed outcome alongside
+   * a convenience `allValid` flag and a boolean-projection helper.
+   *
+   * Callers that previously consumed `batchVerifyProofs` can migrate by calling
+   * `.asBoolean()` on the returned object to preserve the original boolean[]
+   * shape.
+   */
+  async batchVerifyProofsRich(proofIds: string[]): Promise<BatchProofVerificationResult> {
+    const verifiedAt = Date.now();
+    const rows: RichVerificationResult[] = await Promise.all(
+      proofIds.map(id => this.verifyProofRich(id))
+    );
+    const allValid = rows.every(r => r.valid);
+    return {
+      proofCount: rows.length,
+      allValid,
+      results: rows,
+      asBoolean(): boolean[] {
+        return rows.map(r => r.valid);
+      },
+    };
+  }
+
   async getProof(proofId: string): Promise<ZKProof> {
     try {
       const retval = await this.simulateRead('get_proof', [
@@ -1135,6 +1190,11 @@ export class ZKProofsClient {
     }
   }
 
+  /**
+   * @deprecated Use `batchVerifyProofsRich` for typed per-proof outcomes.
+   * Kept for backward compatibility; returns a `ZKVerificationResult[]`
+   * aligned with the input order.
+   */
   async batchVerifyProofs(proofIds: string[]): Promise<ZKVerificationResult[]> {
     return Promise.all(proofIds.map(id => this.verifyProof(id)));
   }
@@ -1207,7 +1267,7 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!credentialHash || credentialHash.length === 0) {
-      throw new StellarIdentityError('credentialHash is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('credentialHash is required', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1243,10 +1303,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!nationalityCommitment || nationalityCommitment.length === 0) {
-      throw new StellarIdentityError('nationalityCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('nationalityCommitment is required', ErrorCode.InvalidInput);
     }
     if (!Array.isArray(allowedCountries) || allowedCountries.length === 0) {
-      throw new StellarIdentityError('allowedCountries must be a non-empty array', 'INVALID_INPUT');
+      throw new StellarIdentityError('allowedCountries must be a non-empty array', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1255,7 +1315,7 @@ export class ZKProofsClient {
         publicInputs: [nationalityCommitment, JSON.stringify(allowedCountries)],
         proofBytes,
         nullifier: this.generateNullifier(`nationality_${nationalityCommitment}`, circuitId, 'manual'),
-        revealedAttributes: options?.revealedAttributeAttribute ?? ['nationality_commitment'],
+        revealedAttributes: options?.revealedAttributes ?? ['nationality_commitment'],
         expiresAt: options?.expiration,
         metadata: { type: 'nationality_verification', countries: allowedCountries.join(','), ...options?.metadata },
       },
@@ -1276,10 +1336,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!ageCommitment || ageCommitment.length === 0) {
-      throw new StellarIdentityError('ageCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('ageCommitment is required', ErrorCode.InvalidInput);
     }
     if (typeof minAge !== 'number' || minAge < 0 || minAge > 150) {
-      throw new StellarIdentityError('minAge must be a number between 0 and 150', 'INVALID_INPUT');
+      throw new StellarIdentityError('minAge must be a number between 0 and 150', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1309,10 +1369,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!incomeCommitment || incomeCommitment.length === 0) {
-      throw new StellarIdentityError('incomeCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('incomeCommitment is required', ErrorCode.InvalidInput);
     }
     if (typeof minIncome !== 'number' || minIncome < 0) {
-      throw new StellarIdentityError('minIncome must be a non-negative number', 'INVALID_INPUT');
+      throw new StellarIdentityError('minIncome must be a non-negative number', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1454,5 +1514,35 @@ export class ZKProofsClient {
 
   private handleError(error: unknown): StellarIdentityError {
     return mapContractError(error);
+  }
+
+  /**
+   * Map a raw contract enum variant string to a `ProofOutcomeKind`.
+   * The Soroban SDK serialises enum variants as their name in snake_case.
+   */
+  private mapProofOutcome(raw: string): ProofOutcomeKind {
+    const map: Record<string, ProofOutcomeKind> = {
+      Valid: 'valid',
+      Expired: 'expired',
+      NotFound: 'not_found',
+      CircuitInactive: 'circuit_inactive',
+      VerificationFailed: 'verification_failed',
+      NullifierReuse: 'nullifier_reuse',
+    };
+    return map[raw] ?? 'verification_failed';
+  }
+
+  /**
+   * Classify a thrown error from a contract call into a `ProofOutcomeKind`
+   * so the rich verification path can always return a typed row rather than
+   * propagating an exception from a single proof in a batch.
+   */
+  private classifyError(error: unknown): ProofOutcomeKind {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/not.?found|NotFound/i.test(msg)) return 'not_found';
+    if (/expir/i.test(msg)) return 'expired';
+    if (/circuit.*inactive|CircuitDeactivated/i.test(msg)) return 'circuit_inactive';
+    if (/nullifier/i.test(msg)) return 'nullifier_reuse';
+    return 'verification_failed';
   }
 }

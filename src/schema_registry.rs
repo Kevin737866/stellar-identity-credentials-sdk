@@ -2,6 +2,7 @@ use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, Bytes, Env, Symbol,
 };
 
+use crate::pause;
 use crate::CredentialSchema;
 
 #[contracterror]
@@ -11,6 +12,7 @@ pub enum SchemaRegistryError {
     NotFound = 2,
     Unauthorized = 3,
     InvalidFormat = 4,
+    ContractPaused = 5,
 }
 
 #[contract]
@@ -35,6 +37,7 @@ impl CredentialSchemaRegistry {
         schema_id: Bytes,
         definition: Bytes,
     ) -> Result<(), SchemaRegistryError> {
+        pause::require_not_paused(&env).map_err(|_| SchemaRegistryError::ContractPaused)?;
         issuer.require_auth();
 
         if schema_id.len() > Self::MAX_SCHEMA_ID_LENGTH {
@@ -77,6 +80,7 @@ impl CredentialSchemaRegistry {
         schema_id: Bytes,
         definition: Bytes,
     ) -> Result<(), SchemaRegistryError> {
+        pause::require_not_paused(&env).map_err(|_| SchemaRegistryError::ContractPaused)?;
         issuer.require_auth();
 
         let current_version: u32 = env
@@ -152,5 +156,82 @@ impl CredentialSchemaRegistry {
 
     fn get_version_key(env: &Env, schema_id: &Bytes, version: u32) -> Symbol {
         SchemaKey::Schema(schema_id.clone(), version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup(env: &Env) -> (Address, Address) {
+        let contract_id = env.register_contract(None, CredentialSchemaRegistry);
+        let issuer = Address::generate(env);
+        (contract_id, issuer)
+    }
+
+    #[test]
+    fn test_register_schema_blocked_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, issuer) = setup(&env);
+        let client = CredentialSchemaRegistryClient::new(&env, &contract_id);
+
+        pause::set_paused(&env, true);
+
+        let result = client.try_register_schema(
+            &issuer,
+            &Bytes::from_slice(&env, b"schema-1"),
+            &Bytes::from_slice(&env, b"{}"),
+        );
+        assert_eq!(result, Err(Ok(SchemaRegistryError::ContractPaused)));
+
+        // Reads remain available while paused.
+        assert_eq!(
+            client.try_validate_schema_exists(&Bytes::from_slice(&env, b"schema-1")),
+            Err(Ok(SchemaRegistryError::NotFound))
+        );
+    }
+
+    #[test]
+    fn test_update_schema_blocked_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, issuer) = setup(&env);
+        let client = CredentialSchemaRegistryClient::new(&env, &contract_id);
+
+        let schema_id = Bytes::from_slice(&env, b"schema-1");
+        client.register_schema(&issuer, &schema_id, &Bytes::from_slice(&env, b"{}"));
+
+        pause::set_paused(&env, true);
+
+        let result = client.try_update_schema(&issuer, &schema_id, &Bytes::from_slice(&env, b"{}"));
+        assert_eq!(result, Err(Ok(SchemaRegistryError::ContractPaused)));
+
+        // Reads remain available while paused.
+        let schema = client.get_schema(&schema_id, &None);
+        assert_eq!(schema.version, 1);
+    }
+
+    #[test]
+    fn test_mutations_work_after_unpause() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, issuer) = setup(&env);
+        let client = CredentialSchemaRegistryClient::new(&env, &contract_id);
+
+        let schema_id = Bytes::from_slice(&env, b"schema-1");
+        pause::set_paused(&env, true);
+        assert_eq!(
+            client.try_register_schema(&issuer, &schema_id, &Bytes::from_slice(&env, b"{}")),
+            Err(Ok(SchemaRegistryError::ContractPaused))
+        );
+
+        pause::set_paused(&env, false);
+        client.register_schema(&issuer, &schema_id, &Bytes::from_slice(&env, b"{}"));
+        client.update_schema(&issuer, &schema_id, &Bytes::from_slice(&env, b"{\"v\":2}"));
+
+        let schema = client.get_schema(&schema_id, &None);
+        assert_eq!(schema.version, 2);
     }
 }

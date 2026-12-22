@@ -9,6 +9,35 @@ troubleshooting tips.
 > `regulatory_reporting`) are marked **[planned]** in place. All other steps
 > target the deployed testnet contracts.
 
+> **Deployment prerequisite.** The SDK ships with **no** hard-coded contract
+> addresses. `DEFAULT_CONFIGS.testnet` (and the mainnet/futurenet variants) are
+> *unconfigured* placeholders: constructing the SDK with them throws a
+> `ConfigurationError` telling you which deployment manifest is missing. Before
+> running any tutorial you must deploy the contracts (or point the SDK at an
+> existing deployment) and pass the resulting addresses explicitly:
+>
+> ```typescript
+> import { StellarIdentitySDK, NETWORKS } from '@stellar-identity/sdk';
+>
+> const sdk = new StellarIdentitySDK({
+>   network: NETWORKS.testnet,
+>   contracts: {
+>     didRegistry: 'C...',        // 56-char Soroban contract id (StrKey, starts with "C")
+>     credentialIssuer: 'C...',
+>     credentialVerifier: 'C...',
+>     reputation: 'C...',
+>     zkAttestation: 'C...',
+>     compliance: 'C...',
+>   },
+> });
+> ```
+>
+> The addresses are printed by the deploy workflow and written to
+> `deployments/<network>.json`. See
+> [deployment-guide.md](./deployment-guide.md) for the full procedure. Every
+> snippet below assumes you have created such an `sdk` instance (the helper
+> `createTestnetSDK()` in the snippets is a stand-in for that construction).
+
 ---
 
 ## Prerequisites
@@ -21,9 +50,45 @@ Before starting any tutorial, ensure you have:
   ```bash
   npm install @stellar-identity/sdk stellar-sdk
   ```
+- **Deployed contracts** on testnet (see [deployment-guide.md](./deployment-guide.md))
+  and the resulting contract ids loaded from `deployments/testnet.json`
 - **Basic familiarity** with TypeScript and Stellar concepts
 
 > **Network:** All tutorials target **testnet** — no real funds are required.
+
+### Working from a checkout of this repository
+
+If you are developing against a local clone rather than the published package,
+the following scripts are defined in `package.json`:
+
+| Command | What it does |
+|---------|--------------|
+| `npm run build` | Build the SDK (CJS + ESM + type declarations) |
+| `npm run dev` | Watch-mode build |
+| `npm run test` | Run the unit test suite |
+| `npm run test:integration` | Run integration tests against a live network (`SDK_INTEGRATION=1`) |
+| `npm run test:examples` | Type-check and run the example scripts |
+| `npm run test:coverage` | Run the test suite with coverage reporting |
+| `npm run type-check` | Type-check without emitting (`tsc --noEmit`) |
+| `npm run lint` | Lint the repository |
+| `npm run format` | Format the repository with Prettier |
+| `npm run cli` | Launch the interactive CLI |
+| `npm run cli:demo` | Run the CLI in scripted demo mode |
+| `npm run cli:help` | Print CLI usage |
+| `npm run example:kyc` | Run the KYC credential example |
+| `npm run example:reputation` | Run the reputation example |
+| `npm run example:age-check` | Run the ZK age-check example |
+| `npm run example:business` | Run the business onboarding example |
+| `npm run build:contracts` | Build the Soroban contracts |
+| `npm run build:sdk` | Build the SDK package |
+| `npm run build:ui` | Build the UI package |
+| `npm run docs` | Build the documentation site |
+| `npm run docs:watch` | Serve the documentation site in watch mode |
+| `npm run docs:check` | Verify that every documented `npm run <script>` exists |
+
+> The CLI and example scripts require a configured deployment (see above); they
+> read contract ids from `deployments/<network>.json` or from the
+> `STELLAR_IDENTITY_CONTRACTS` environment variable.
 
 ---
 
@@ -36,16 +101,29 @@ resolve it to fetch your DID document.
 
 - A funded Stellar testnet account (keypair)  
 - SDK installed: `npm install @stellar-identity/sdk stellar-sdk`
+- Deployed testnet contracts and their ids (see the deployment prerequisite above)
 
 ### 1.2 — Full Code
 
 ```typescript
-import { StellarIdentitySDK, DEFAULT_CONFIGS, UTILS } from '@stellar-identity/sdk';
-import { Keypair } from 'stellar-sdk';
+import { StellarIdentitySDK, NETWORKS, UTILS } from '@stellar-identity/sdk';
+import { readFileSync } from 'node:fs';
+
+// Contract ids come from the deployment manifest produced by the deploy
+// workflow. There are no built-in addresses: passing DEFAULT_CONFIGS.testnet
+// throws a ConfigurationError because that network is unconfigured.
+const manifest = JSON.parse(readFileSync('deployments/testnet.json', 'utf8'));
+
+function createTestnetSDK() {
+  return new StellarIdentitySDK({
+    network: NETWORKS.testnet,
+    contracts: manifest.contracts,
+  });
+}
 
 async function createFirstDID() {
   // 1. Initialize the SDK for testnet
-  const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
+  const sdk = createTestnetSDK();
 
   // 2. Generate a keypair (in production, load from secure storage)
   const keypair = UTILS.generateKeypair();
@@ -137,7 +215,8 @@ My address: GBQQ6Q...
 | `Invalid Stellar address` | Ensure the public key starts with `G` and is 56 characters. |
 | `Too many verification methods` | Maximum is 20. Reduce the array. |
 | `Network timeout` | Check your internet connection and try again — testnet RPC can be slow. |
-| `Contract not found` | Use `DEFAULT_CONFIGS.testnet` to ensure correct contract addresses. |
+| `ConfigMissingContract` / `ConfigurationError` | You passed an unconfigured network (e.g. `DEFAULT_CONFIGS.testnet`). Deploy the contracts and pass the ids from `deployments/testnet.json`. |
+| `InvalidContractAddress` | Contract ids must be 56-character Soroban StrKey identifiers starting with `C`, not arbitrary hex. |
 
 ---
 
@@ -151,14 +230,21 @@ verify that credential from the perspective of a relying party (verifier).
 - Completed **Tutorial 1** or understand DID basics  
 - Two Stellar testnet keypairs: one **issuer** and one **user**  
 - SDK installed
+- Deployed testnet contracts and their ids
 
 ### 2.2 — Full Code
 
 ```typescript
-import { StellarIdentitySDK, DEFAULT_CONFIGS, UTILS } from '@stellar-identity/sdk';
+import { StellarIdentitySDK, NETWORKS, UTILS } from '@stellar-identity/sdk';
+import { readFileSync } from 'node:fs';
+
+const manifest = JSON.parse(readFileSync('deployments/testnet.json', 'utf8'));
 
 async function kycCredentialFlow() {
-  const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
+  const sdk = new StellarIdentitySDK({
+    network: NETWORKS.testnet,
+    contracts: manifest.contracts,
+  });
 
   // ── Participants ──────────────────────────────────────────────────────
   const issuerKeypair = UTILS.generateKeypair();  // KYC Provider
@@ -288,6 +374,7 @@ console.log(`User has ${credentialIds.length} credentials. All valid: ${allValid
 | `credentialData` is empty string | The data is decompressed on read; ensure you use `getCredential()` to retrieve it. |
 | `Expired: true` | The credential's expiration date is in the past. Set a future `expirationDate`. |
 | "Too many credential types" | Maximum 10 types per credential. |
+| `ConfigurationError` | The network is unconfigured. Pass contract ids from `deployments/testnet.json`. |
 
 ---
 
@@ -301,6 +388,7 @@ their actual birth date or age.
 - Completed **Tutorial 1** (DID creation)  
 - Node.js 18+  
 - SDK installed
+- Deployed testnet contracts and their ids
 
 ### 3.2 — How ZK Age Proofs Work
 
@@ -314,10 +402,16 @@ keeping their birth year private:
 ### 3.3 — Full Code
 
 ```typescript
-import { StellarIdentitySDK, DEFAULT_CONFIGS, UTILS } from '@stellar-identity/sdk';
+import { StellarIdentitySDK, NETWORKS, UTILS } from '@stellar-identity/sdk';
+import { readFileSync } from 'node:fs';
+
+const manifest = JSON.parse(readFileSync('deployments/testnet.json', 'utf8'));
 
 async function privacyPreservingAgeCheck() {
-  const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
+  const sdk = new StellarIdentitySDK({
+    network: NETWORKS.testnet,
+    contracts: manifest.contracts,
+  });
 
   // ── User setup ────────────────────────────────────────────────────────
   const userKeypair = UTILS.generateKeypair();
@@ -443,6 +537,7 @@ What stays private:   Exact age, birth year, identity
 | `generateCommitment` returns different values | Commitments are deterministic only when using the same `privateData` and `salt`. |
 | "circuit not found" | Use `age_range_proof` as the circuit ID. Active circuits can be listed via `sdk.zkProofs.getActiveCircuits()`. |
 | Proof expiration | Set `expiresAt` in the options to control proof lifetime (default: no expiry). |
+| `ConfigurationError` | The network is unconfigured. Pass contract ids from `deployments/testnet.json`. |
 
 ---
 
@@ -455,6 +550,7 @@ and generate a compliance report — all without sharing the screened party's id
 
 - Completed **Tutorial 1** or **Tutorial 2**  
 - SDK installed  
+- Deployed testnet contracts and their ids
 - (Optional) API key from Chainalysis / Elliptic / ComplyAdvantage for external enrichment
 
 ### 4.2 — Full Code
@@ -462,14 +558,18 @@ and generate a compliance report — all without sharing the screened party's id
 ```typescript
 import {
   StellarIdentitySDK,
-  DEFAULT_CONFIGS,
-  UTILS,
   ComplianceClient,
+  NETWORKS,
+  UTILS,
 } from '@stellar-identity/sdk';
+import { readFileSync } from 'node:fs';
+
+const manifest = JSON.parse(readFileSync('deployments/testnet.json', 'utf8'));
+const config = { network: NETWORKS.testnet, contracts: manifest.contracts };
 
 async function complianceScreening() {
-  const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
-  const compliance = new ComplianceClient(DEFAULT_CONFIGS.testnet);
+  const sdk = new StellarIdentitySDK(config);
+  const compliance = new ComplianceClient(config);
 
   // ── Participants ──────────────────────────────────────────────────────
   const userKeypair = UTILS.generateKeypair();
@@ -707,6 +807,7 @@ console.log('  Verified: ', isValid);
 | "AddressBlocked" error | The address matched a sanctions list entry. Investigate with the compliance team. |
 | `requiresTravelRule` is `false` for large amounts | Ensure the `amount` string can be parsed as a number ≥ 1000. |
 | `proveComplianceStatus` fails for blocked addresses | The method validates the address is clear before generating a proof. |
+| `ConfigurationError` | The network is unconfigured. Pass contract ids from `deployments/testnet.json`. |
 
 ---
 
@@ -715,11 +816,20 @@ console.log('  Verified: ', isValid);
 Here's a condensed example that combines all four tutorials into a single end-to-end flow:
 
 ```typescript
-import { StellarIdentitySDK, DEFAULT_CONFIGS, UTILS, ComplianceClient } from '@stellar-identity/sdk';
+import {
+  StellarIdentitySDK,
+  ComplianceClient,
+  NETWORKS,
+  UTILS,
+} from '@stellar-identity/sdk';
+import { readFileSync } from 'node:fs';
+
+const manifest = JSON.parse(readFileSync('deployments/testnet.json', 'utf8'));
+const config = { network: NETWORKS.testnet, contracts: manifest.contracts };
 
 async function endToEndFlow() {
-  const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
-  const compliance = new ComplianceClient(DEFAULT_CONFIGS.testnet);
+  const sdk = new StellarIdentitySDK(config);
+  const compliance = new ComplianceClient(config);
 
   const issuerKP = UTILS.generateKeypair();
   const userKP   = UTILS.generateKeypair();
@@ -761,27 +871,3 @@ endToEndFlow().catch(console.error);
 ```
 
 ### Expected Output
-
-```
-1️⃣  DID: did:stellar:GAHE...
-2️⃣  KYC valid: true
-3️⃣  Age ≥ 21: true
-4️⃣  Compliance: CLEAR
-
-🎉 All checks passed — user is fully onboarded!
-```
-
----
-
-## Next Steps
-
-- **API Reference** — Full method signatures and types: [api-reference.md](./api-reference.md)
-- **Integration Guide** — Advanced patterns for production: [integration-guide.md](./integration-guide.md)
-- **Compliance Docs** — Deep dive into sanctions screening: [compliance-screening.md](./compliance-screening.md)
-- **Deployment Guide** — Deploy contracts to testnet/mainnet: [deployment-guide.md](./deployment-guide.md)
-- **Contributing** — How to contribute to the SDK: [CONTRIBUTING.md](../CONTRIBUTING.md)
-- **Architecture** — Architecture Decision Records: [adr/](./adr/)
-
----
-
-**Built with ❤️ for the Stellar ecosystem**

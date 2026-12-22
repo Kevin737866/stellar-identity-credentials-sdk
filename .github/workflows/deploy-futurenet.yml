@@ -1,12 +1,11 @@
 name: Deploy to Stellar Futurenet
 
+# Non-gating workflow (environment-dependent deployment).
+# Triggered manually via workflow_dispatch so missing environment secrets or
+# external RPC issues do not gate merges or keep the default branch red.
+# See docs/ci-triage.md.
+
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
   workflow_dispatch:
     inputs:
       dry_run:

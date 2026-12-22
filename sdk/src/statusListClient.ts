@@ -27,6 +27,77 @@ function encodeStr(value: string): Uint8Array {
   return encoder.encode(value);
 }
 
+/**
+ * Build the `ScVal` argument list for `create_status_list`.
+ * Exported so contract-boundary tests can validate the encoded types
+ * against the contract's declared parameters.
+ */
+export function encodeCreateStatusListArgs(
+  admin: string,
+  listId: string,
+  size: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(size, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `update_status_list_entry`.
+ */
+export function encodeUpdateStatusListEntryArgs(
+  admin: string,
+  listId: string,
+  index: number,
+  revoked: boolean,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(index, { type: 'u32' }),
+    nativeToScVal(revoked, { type: 'bool' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `check_status_list_entry`.
+ */
+export function encodeCheckStatusListArgs(
+  listId: string,
+  index: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(index, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `expand_status_list`.
+ */
+export function encodeExpandStatusListArgs(
+  admin: string,
+  listId: string,
+  minSize: number,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [
+    new Address(admin).toScVal(),
+    nativeToScVal(encodeStr(listId), { type: 'bytes' }),
+    nativeToScVal(minSize, { type: 'u32' }),
+  ];
+}
+
+/**
+ * Build the `ScVal` argument list for `get_metadata`.
+ */
+export function encodeGetMetadataArgs(
+  listId: string,
+): import('stellar-sdk').xdr.ScVal[] {
+  return [nativeToScVal(encodeStr(listId), { type: 'bytes' })];
+}
+
 export interface StatusListMetadata {
   id: string;
   issuer: string;
@@ -101,10 +172,7 @@ export class StatusListClient {
   ): Promise<boolean> {
     this.logger.debug(`Checking status list: ${listId}[${index}]`);
 
-    const args = [
-      nativeToScVal(encodeStr(listId)),
-      nativeToScVal(index, { type: 'u32' }),
-    ];
+    const args = encodeCheckStatusListArgs(listId, index);
 
     const retval = await this.simulateRead('check_status_list_entry', args);
     return Boolean(scValToNative(retval));

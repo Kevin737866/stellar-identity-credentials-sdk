@@ -14,6 +14,7 @@ pub mod did_recovery;
 pub mod did_registry;
 pub mod event_index;
 pub mod gas_benchmark;
+pub mod pause;
 pub mod rate_limiter;
 pub mod reputation_oracle;
 pub mod reputation_score;
@@ -95,6 +96,8 @@ pub use event_index::EventRecord;
 pub use event_index::EventStreamPage;
 pub use event_index::IndexedEventType;
 pub use event_index::PaginatedEvents;
+pub use pause::PauseError;
+pub use pause::PauseState;
 pub use rate_limiter::RateLimitConfig;
 pub use rate_limiter::RateLimitError;
 pub use rate_limiter::RateLimitStatus;
@@ -174,6 +177,10 @@ pub struct Service {
     pub endpoint: Bytes,
 }
 
+/// On-chain credential record. This is a compact registry entry (opaque claim
+/// bytes plus a type vector), not a W3C VC data-model document; the SDK maps it
+/// to and from the data model in `sdk/src/vcDataModel.ts` (see
+/// `docs/vc-data-model-conformance.md`).
 #[contracttype]
 #[derive(Clone)]
 pub struct VerifiableCredential {

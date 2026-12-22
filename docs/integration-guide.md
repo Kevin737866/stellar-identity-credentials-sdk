@@ -6,8 +6,8 @@ This guide walks you through common integration patterns with the Stellar Identi
 > are not yet compiled into the deployed contracts (`presentation`,
 > `regulatory_reporting`). Where a step depends on one it is marked
 > **[planned]** in place. Treat unmarked steps as executable today against
-> testnet. Run `npm run docs:check-commands` to verify the commands
-> referenced in this guide exist in the repository.
+> testnet. Run `npm run docs:check` to verify the commands referenced in
+> this guide exist in the repository.
 
 ## Prerequisites
 

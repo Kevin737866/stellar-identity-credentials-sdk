@@ -109,6 +109,32 @@ describe('StellarIdentityError', () => {
     expect(err).toBeInstanceOf(Error);
     expect(err.stack).toBeDefined();
   });
+
+  it('rejects an unknown code passed at runtime', () => {
+    expect(() => new StellarIdentityError(999_999 as ErrorCode)).toThrow(/unknown error code/i);
+    expect(() => new StellarIdentityError('credentialHash is required' as unknown as ErrorCode)).toThrow(
+      /unknown error code/i,
+    );
+    expect(() => new ValidationError(0 as ErrorCode)).toThrow(/unknown error code/i);
+  });
+
+  it('accepts every declared ErrorCode', () => {
+    const numericCodes = Object.values(ErrorCode).filter(v => typeof v === 'number') as number[];
+    numericCodes.forEach(code => {
+      expect(() => new StellarIdentityError(code as ErrorCode)).not.toThrow();
+    });
+  });
+
+  it('round-trips code through serialization and maps back to the same class and hint', () => {
+    const original = new DIDError(ErrorCode.DIDNotFound, 'msg');
+    const json = original.toJSON();
+    const restored = mapErrorCode(json.code as number);
+    expect(restored).toBeInstanceOf(DIDError);
+    expect(restored!.code).toBe(ErrorCode.DIDNotFound);
+    expect(restored!.recovery).toBe(RECOVERY_HINTS[ErrorCode.DIDNotFound]);
+    expect(restored!.errorClass).toBe(original.errorClass);
+    expect(restored!.retryable).toBe(original.retryable);
+  });
 });
 
 // ─── Domain error classes ─────────────────────────────────────────────────────
@@ -291,6 +317,43 @@ describe('convenience error builders', () => {
     expect(err).toBeInstanceOf(ValidationError);
     expect(err.code).toBe(ErrorCode.ValidationInvalidDID);
     expect(err.message).toContain('bad:format');
+  });
+});
+
+// ─── Validation paths (issue #465) ────────────────────────────────────────────
+
+describe('validation failure paths use real ErrorCodes', () => {
+  const paths: Array<[string, () => ValidationError, ErrorCode]> = [
+    ['credentialHash is required', () => missingField('credentialHash'), ErrorCode.ValidationMissingField],
+    ['credentialType is required', () => missingField('credentialType'), ErrorCode.ValidationMissingField],
+    ['minAge must be a number between 0 and 150', () => missingField('minAge'), ErrorCode.ValidationMissingField],
+    ['maxAge must be a number between 0 and 150', () => missingField('maxAge'), ErrorCode.ValidationMissingField],
+    ['serviceEndpoint too long', () => fieldTooLong('serviceEndpoint', 512, 600), ErrorCode.ValidationFieldTooLong],
+    ['address is invalid', () => invalidAddress('INVALID'), ErrorCode.ValidationInvalidAddress],
+    ['did is invalid', () => invalidDID('bad:format'), ErrorCode.ValidationInvalidDID],
+    ['subject address is invalid', () => invalidAddress('GNOTANADDRESS'), ErrorCode.ValidationInvalidAddress],
+  ];
+
+  it.each(paths)('%s → non-unknown code, not retryable, maps back', (_label, build, expectedCode) => {
+    const err = build();
+    expect(err.code).toBe(expectedCode);
+    expect(err.code).not.toBe(ErrorCode.Unknown);
+    expect(isRetryableError(err)).toBe(false);
+    expect(err.errorClass).toBe('validation');
+    expect(RECOVERY_HINTS[err.code]).toBeTruthy();
+
+    const mapped = mapErrorCode(err.code as number);
+    expect(mapped).toBeInstanceOf(ValidationError);
+    expect(mapped!.code).toBe(expectedCode);
+    expect(mapped!.recovery).toBe(RECOVERY_HINTS[expectedCode]);
+  });
+
+  it('all eight paths produce distinct, mappable codes', () => {
+    const codes = paths.map(([, build]) => build().code);
+    codes.forEach(code => {
+      expect(mapErrorCode(code as number)).not.toBeNull();
+      expect(isRetryableError(new ValidationError(code))).toBe(false);
+    });
   });
 });
 

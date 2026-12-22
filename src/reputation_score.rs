@@ -3,6 +3,7 @@ use soroban_sdk::{
 };
 
 use crate::contract_upgrade;
+use crate::pause;
 use crate::rate_limiter::{check_rate_limit, defaults};
 use crate::reentrancy_guard::ReentrancyGuard;
 use crate::{clamp_page_size, PaginatedReputationHistory};
@@ -195,6 +196,8 @@ pub enum ReputationScoreError {
     RateLimitExceeded = 9,
     /// An unstake was requested but its cooldown has not elapsed yet.
     CooldownActive = 10,
+    /// The contract is paused for an emergency; state-changing calls are blocked.
+    ContractPaused = 11,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -231,6 +234,7 @@ impl ReputationScore {
 
     /// Initialize a user's reputation record. Idempotent.
     pub fn initialize_reputation(env: Env, address: Address) -> Result<(), ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         if env
             .storage()
             .persistent()
@@ -461,6 +465,7 @@ impl ReputationScore {
         caller: Address,
         thresholds: TierThresholds,
     ) -> Result<(), ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         caller.require_auth();
         let admin = Self::get_admin(&env);
         if caller != admin {
@@ -518,6 +523,7 @@ impl ReputationScore {
         success: bool,
         amount: i128,
     ) -> Result<u32, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         // Rate limit: max 20 updates per address per 60 seconds
         check_rate_limit(
             &env,
@@ -601,6 +607,7 @@ impl ReputationScore {
         valid: bool,
         credential_type: Bytes,
     ) -> Result<u32, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         if credential_type.is_empty() {
             return Err(ReputationScoreError::InvalidInput);
         }
@@ -676,6 +683,7 @@ impl ReputationScore {
         weight: u32,
         reason: Bytes,
     ) -> Result<TrustAttestation, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         truster.require_auth();
 
         if truster == subject {
@@ -769,6 +777,7 @@ impl ReputationScore {
         caller: Address,
         config: Config,
     ) -> Result<(), ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         caller.require_auth();
         let admin = Self::get_admin(&env);
         if caller != admin {
@@ -801,6 +810,18 @@ impl ReputationScore {
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
+
+    /// Reject state-changing calls while the emergency pause is active.
+    ///
+    /// Read paths (scores, tiers, history, leaderboard, trust graph, stake
+    /// status) deliberately do not call this, so clients can still inspect
+    /// state during an incident.
+    fn ensure_not_paused(env: &Env) -> Result<(), ReputationScoreError> {
+        if pause::is_paused(env) {
+            return Err(ReputationScoreError::ContractPaused);
+        }
+        Ok(())
+    }
 
     fn get_admin(env: &Env) -> Address {
         env.storage()
@@ -890,6 +911,7 @@ impl ReputationScore {
         caller: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         caller.require_auth();
         contract_upgrade::upgrade(&env, &caller, new_wasm_hash)
             .map_err(|_| ReputationScoreError::Unauthorized)
@@ -960,6 +982,7 @@ impl ReputationScore {
     /// no reference to a Stellar Asset Contract, so custody and the `transfer`
     /// call belong to whoever owns the asset.
     pub fn stake(env: Env, address: Address, amount: u64) -> Result<u32, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         address.require_auth();
         if amount == 0 {
             return Err(ReputationScoreError::InvalidInput);
@@ -986,6 +1009,7 @@ impl ReputationScore {
 
     /// Start an unstake and return the ledger timestamp at which it matures.
     pub fn request_unstake(env: Env, address: Address) -> Result<u64, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         address.require_auth();
 
         let profile = Self::load_profile(&env, address.clone())?;
@@ -1020,6 +1044,7 @@ impl ReputationScore {
     /// what stops an attacker from staking and immediately pulling it back out
     /// to reset their reputation weight.
     pub fn finalize_unstake(env: Env, address: Address) -> Result<u64, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         address.require_auth();
 
         let pending = Self::load_pending_unstake(&env, &address)?
@@ -1056,6 +1081,7 @@ impl ReputationScore {
         subject: Address,
         bps: u32,
     ) -> Result<u64, ReputationScoreError> {
+        Self::ensure_not_paused(&env)?;
         caller.require_auth();
         let admin = Self::get_admin(&env);
         if caller != admin {
@@ -1955,5 +1981,265 @@ mod tests {
         assert_eq!(diamond_req.tier, ReputationTier::Diamond);
         assert_eq!(diamond_req.min_score, 950);
         assert_eq!(diamond_req.max_score, 1000);
+    }
+
+    // ── Emergency pause (#498) ────────────────────────────────────────────────
+
+    fn pause_contract(env: &Env, admin: &Address) {
+        pause::pause(env, admin, Symbol::new(env, "incident")).unwrap();
+    }
+
+    #[test]
+    fn paused_contract_blocks_all_mutations() {
+        let env = setup_env();
+        let (admin, user) = bootstrap(&env);
+        let truster = Address::generate(&env);
+        ReputationScore::initialize_reputation(env.clone(), truster.clone()).unwrap();
+        ReputationScore::stake(env.clone(), user.clone(), XLM_IN_STROOPS).unwrap();
+
+        pause_contract(&env, &admin);
+
+        let cred = Bytes::from_slice(&env, b"KYC");
+        assert_eq!(
+            ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 0)
+                .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::update_credential_reputation(
+                env.clone(),
+                user.clone(),
+                true,
+                cred.clone()
+            )
+            .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::batch_update_transaction_reputation(
+                env.clone(),
+                Vec::from_array(&env, [(user.clone(), true, 0)])
+            )
+            .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::attest_trust(
+                env.clone(),
+                truster.clone(),
+                user.clone(),
+                100,
+                Bytes::from_slice(&env, b"reason")
+            )
+            .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::set_tier_thresholds(
+                env.clone(),
+                admin.clone(),
+                ReputationScore::get_tier_thresholds(env.clone())
+            )
+            .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::update_config(env.clone(), admin.clone(), default_config())
+                .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::stake(env.clone(), user.clone(), 1).unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::request_unstake(env.clone(), user.clone()).unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::finalize_unstake(env.clone(), user.clone()).unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::slash_stake(env.clone(), admin.clone(), user.clone(), 100)
+                .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+        assert_eq!(
+            ReputationScore::initialize_reputation(env.clone(), Address::generate(&env))
+                .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+    }
+
+    #[test]
+    fn paused_contract_keeps_reads_available() {
+        let env = setup_env();
+        let (admin, user) = bootstrap(&env);
+        ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 0).unwrap();
+
+        pause_contract(&env, &admin);
+
+        assert_eq!(
+            ReputationScore::get_reputation_score(env.clone(), user.clone()),
+            BASE_SCORE + 10
+        );
+        assert_eq!(
+            ReputationScore::get_reputation_tier(env.clone(), user.clone()),
+            ReputationTier::Bronze
+        );
+        assert!(ReputationScore::get_reputation_history(env.clone(), user.clone(), 10).is_ok());
+        assert!(ReputationScore::get_effective_score(env.clone(), user.clone()).is_ok());
+        assert!(ReputationScore::get_stake(env.clone(), user.clone()).is_ok());
+        assert!(ReputationScore::get_rank(env.clone(), user.clone()).is_ok());
+        assert_eq!(
+            ReputationScore::get_leaderboard(env.clone(), 0, 10, None).len(),
+            1
+        );
+        assert!(ReputationScore::get_trust_graph(env.clone(), user, 1).is_ok());
+    }
+
+    #[test]
+    fn unpausing_restores_mutations() {
+        let env = setup_env();
+        let (admin, user) = bootstrap(&env);
+
+        pause_contract(&env, &admin);
+        assert_eq!(
+            ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 0)
+                .unwrap_err(),
+            ReputationScoreError::ContractPaused
+        );
+
+        pause::unpause(&env, &admin).unwrap();
+        let score =
+            ReputationScore::update_transaction_reputation(env.clone(), user.clone(), true, 0)
+                .unwrap();
+        assert_eq!(score, BASE_SCORE + 10);
+    }
+
+    // ── Property-based tests (#501) ───────────────────────────────────────────
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Scores always stay within the documented range regardless of input.
+        #[test]
+        fn prop_score_stays_in_range(
+            outcomes in prop::collection::vec(any::<bool>(), 0..64),
+            amounts in prop::collection::vec(any::<i128>(), 0..64),
+        ) {
+            let env = setup_env();
+            let (_, user) = bootstrap(&env);
+            for (success, amount) in outcomes.iter().zip(amounts.iter()) {
+                let score = ReputationScore::update_transaction_reputation(
+                    env.clone(),
+                    user.clone(),
+                    *success,
+                    *amount,
+                )
+                .unwrap();
+                prop_assert!(score <= MAX_SCORE);
+            }
+            let final_score = ReputationScore::get_reputation_score(env, user);
+            prop_assert!(final_score <= MAX_SCORE);
+        }
+
+        /// Tier mapping agrees with the configured thresholds at every boundary.
+        #[test]
+        fn prop_tier_mapping_matches_thresholds(raw in 0u32..=1000) {
+            let env = setup_env();
+            bootstrap(&env);
+            let t = ReputationScore::get_tier_thresholds(env.clone());
+            let tier = ReputationScore::tier_from_raw_score(&env, raw);
+            let expected = if raw >= t.diamond_min {
+                ReputationTier::Diamond
+            } else if raw >= t.platinum_min {
+                ReputationTier::Platinum
+            } else if raw >= t.gold_min {
+                ReputationTier::Gold
+            } else if raw >= t.silver_min {
+                ReputationTier::Silver
+            } else {
+                ReputationTier::Bronze
+            };
+            prop_assert_eq!(tier, expected);
+        }
+
+        /// Stake bonus is monotonic in stake and never exceeds its cap.
+        #[test]
+        fn prop_stake_bonus_monotonic(a in 0u64..=u64::MAX / 2, b in 0u64..=u64::MAX / 2) {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let bonus_lo = ReputationScore::stake_bonus(lo);
+            let bonus_hi = ReputationScore::stake_bonus(hi);
+            prop_assert!(bonus_lo <= bonus_hi);
+            prop_assert!(bonus_hi <= MAX_STAKE_BONUS);
+        }
+
+        /// Growth multiplier is monotonic in stake and bounded by 2.0x.
+        #[test]
+        fn prop_growth_multiplier_bounded(a in 0u64..=u64::MAX / 2, b in 0u64..=u64::MAX / 2) {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let m_lo = ReputationScore::growth_multiplier_bps(lo);
+            let m_hi = ReputationScore::growth_multiplier_bps(hi);
+            prop_assert!(m_lo <= m_hi);
+            prop_assert!(m_hi <= BPS_DENOMINATOR + STAKE_GROWTH_BPS_MAX);
+        }
+
+        /// Extreme weights and stakes never overflow the scaled gain.
+        #[test]
+        fn prop_scaled_gain_no_overflow(weight in any::<u32>(), stake in any::<u64>()) {
+            let gain = ReputationScore::stake_scaled_gain(weight, stake);
+            prop_assert!(gain >= weight);
+        }
+
+        /// Aggregating trust weights is order-independent.
+        #[test]
+        fn prop_trust_aggregation_order_independent(
+            weights in prop::collection::vec(1u32..=MAX_TRUST_WEIGHT, 1..8),
+        ) {
+            let env = setup_env();
+            let (_, user) = bootstrap(&env);
+            for w in weights.iter() {
+                let truster = Address::generate(&env);
+                ReputationScore::attest_trust(
+                    env.clone(),
+                    truster,
+                    user.clone(),
+                    *w,
+                    Bytes::from_slice(&env, b"reason"),
+                )
+                .unwrap();
+            }
+            let graph = ReputationScore::get_trust_graph(env.clone(), user, 1).unwrap();
+            let expected: u32 = weights.iter().fold(0u32, |acc, w| acc.saturating_add(*w));
+            prop_assert_eq!(graph.aggregate_weight, expected);
+        }
+    }
+
+    /// Regression: a score at the exact tier boundary must map to the higher tier.
+    #[test]
+    fn regression_tier_boundary_exact_threshold() {
+        let env = setup_env();
+        bootstrap(&env);
+        let t = ReputationScore::get_tier_thresholds(env.clone());
+        assert_eq!(
+            ReputationScore::tier_from_raw_score(&env, t.silver_min),
+            ReputationTier::Silver
+        );
+        assert_eq!(
+            ReputationScore::tier_from_raw_score(&env, t.gold_min),
+            ReputationTier::Gold
+        );
+        assert_eq!(
+            ReputationScore::tier_from_raw_score(&env, t.platinum_min),
+            ReputationTier::Platinum
+        );
+        assert_eq!(
+            ReputationScore::tier_from_raw_score(&env, t.diamond_min),
+            ReputationTier::Diamond
+        );
     }
 }

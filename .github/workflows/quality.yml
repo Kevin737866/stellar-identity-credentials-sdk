@@ -14,7 +14,7 @@ permissions:
 env:
   # Coverage thresholds (percent)
   COVERAGE_CONTRACTS: 80
-  COVERAGE_SDK: 80
+  COVERAGE_SDK: 90
   COVERAGE_UI: 75
   # Complexity / length limits
   MAX_COMPLEXITY: 15
@@ -38,7 +38,7 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Run SDK tests with coverage
-        run: npx jest --coverage --coverageDirectory=coverage/sdk --passWithNoTests 2>&1 || true
+        run: npx jest --coverage --coverageDirectory=coverage/sdk 2>&1
 
       - name: Check SDK coverage threshold
         run: |
@@ -58,7 +58,8 @@ jobs:
                   print(f"::error::SDK coverage {lines_pct:.1f}% is below {threshold}% threshold")
                   sys.exit(1)
           except FileNotFoundError:
-              print("::warning::Coverage report not found — skipping threshold check")
+              print("::error::Coverage report not found — failing coverage gate")
+              sys.exit(1)
           EOF
 
       - name: Upload SDK coverage report
@@ -87,7 +88,7 @@ jobs:
       - name: Run UI tests with coverage
         run: |
           cd ui
-          npx jest --coverage --coverageDirectory=../coverage/ui --passWithNoTests 2>&1 || true
+          npx jest --coverage --coverageDirectory=../coverage/ui 2>&1
 
       - name: Check UI coverage threshold
         run: |
@@ -107,7 +108,8 @@ jobs:
                   print(f"::error::UI coverage {lines_pct:.1f}% is below {threshold}% threshold")
                   sys.exit(1)
           except FileNotFoundError:
-              print("::warning::Coverage report not found — skipping threshold check")
+              print("::error::Coverage report not found — failing coverage gate")
+              sys.exit(1)
           EOF
 
       - name: Upload UI coverage report
@@ -247,3 +249,22 @@ jobs:
         with:
           header: quality-report
           path: quality-report.md
+
+  lockfile-drift:
+    name: Lockfile Drift Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Verify root lockfile is in sync
+        run: npm ci --ignore-scripts
+
+      - name: Verify ui lockfile is in sync
+        run: |
+          cd ui
+          npm ci --ignore-scripts
