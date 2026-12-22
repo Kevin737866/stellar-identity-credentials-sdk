@@ -95,6 +95,8 @@
     "dist/**/*",
     "cli/**/*",
     "docs/cli-guide.md",
+    "docs/vc-data-model-conformance.md",
+    "sdk/contexts/*.jsonld",
     "README.md",
     "LICENSE"
   ],

@@ -52,8 +52,11 @@ export interface Service {
 }
 
 /**
- * W3C Verifiable Credential (VC) 2.0 data model.
- * Represents a cryptographically signed credential issued by an authority.
+ * On-chain credential record as stored by the credential issuer contract.
+ *
+ * This is NOT a W3C VC data-model document: claims are opaque and there is no
+ * `@context`. Use `toW3CCredential()` from `vcDataModel` for the data-model
+ * form; see docs/vc-data-model-conformance.md for the mapping.
  * @category Types
  */
 export interface VerifiableCredential {
