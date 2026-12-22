@@ -177,6 +177,10 @@ pub struct Service {
     pub endpoint: Bytes,
 }
 
+/// On-chain credential record. This is a compact registry entry (opaque claim
+/// bytes plus a type vector), not a W3C VC data-model document; the SDK maps it
+/// to and from the data model in `sdk/src/vcDataModel.ts` (see
+/// `docs/vc-data-model-conformance.md`).
 #[contracttype]
 #[derive(Clone)]
 pub struct VerifiableCredential {

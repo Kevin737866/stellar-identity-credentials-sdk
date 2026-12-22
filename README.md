@@ -10,7 +10,7 @@ A comprehensive SDK for building decentralized identity and verifiable credentia
 
 ### Core Identity Management
 - **DID Registry**: W3C-compliant decentralized identifier management using `did:stellar` method
-- **Verifiable Credentials**: Complete VC 2.0 implementation for issuing, verifying, and managing credentials
+- **Verifiable Credentials**: On-chain issuance, verification and revocation, with conversion to and validation against the W3C VC Data Model 2.0 / 1.1 (see [conformance](docs/vc-data-model-conformance.md) for exactly what is covered)
 - **Reputation System**: On-chain reputation scoring based on transaction history and credential validity
 - **Zero-Knowledge Proofs**: Privacy-preserving attestations and selective disclosure
 - **Compliance Integration**: Built-in sanctions screening and risk assessment

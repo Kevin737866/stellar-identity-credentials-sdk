@@ -1,17 +1,28 @@
-name: Publish to npm
+# DEPRECATED: Publishing is now handled by release.yml, which validates the
+# tag against package.json and runs a full smoke-test before publishing.
+#
+# This file is intentionally disabled (no trigger) and kept only as a
+# reference until release.yml is confirmed working in production.
+# Remove this file after the first successful release via release.yml.
+
+name: Publish to npm (deprecated)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type YES to run the legacy publish workflow"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   publish:
+    name: Legacy publish (use release.yml instead)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
+    if: ${{ github.event.inputs.confirm == 'YES' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,15 +32,21 @@ jobs:
           registry-url: 'https://registry.npmjs.org/'
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
-      - name: Build
+      - name: Build SDK and CLI
         run: npm run build
 
-      - name: Verify build
+      - name: Verify CJS bundle
+        run: node -e "const sdk = require('./dist/index.js'); console.log('CJS OK:', Object.keys(sdk).length, 'exports')"
+
+      - name: Verify ESM bundle
+        run: node --input-type=module --eval "import('./dist/index.mjs').then(m => { console.log('ESM OK:', Object.keys(m).length, 'exports'); process.exit(0); })"
+
+      - name: Verify CLI binary
         run: |
-          node -e "const sdk = require('./dist/index.js'); console.log('CJS build OK:', Object.keys(sdk).length, 'exports')"
-          node -e "import('./dist/index.mjs').then(m => console.log('ESM build OK:', Object.keys(m).length, 'exports'))"
+          test -f ./dist/cli/index.js || (echo "::error::dist/cli/index.js not found" && exit 1)
+          node ./dist/cli/index.js --version
 
       - name: Publish to npm
         run: npm publish --provenance --access public

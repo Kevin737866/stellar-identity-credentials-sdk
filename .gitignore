@@ -65,9 +65,27 @@ stellar-identity-config-*.json
 pr-106.md
 pr-110.md
 
+# Build logs and local scripts
+fix_errors.py
+fix_errors_2.py
+cargo_check.log
+ci.log
+gh_run.log
+gas-benchmark-baseline.txt
+
+# npm pack output
+*.tgz
+
+# CLI dist (compiled from cli/index.ts)
+dist/cli/
+
+# Storybook
+ui/storybook-static/
 # Test snapshots
 **/__snapshots__/
 *.snap
+testsnapshot
+**/testsnapshot/
 
 # Build artifacts
 dist/

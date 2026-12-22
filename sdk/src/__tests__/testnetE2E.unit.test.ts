@@ -36,7 +36,21 @@ jest.mock('stellar-sdk', () => {
   };
 });
 
-describe('SDK client integration with an isolated Soroban RPC', () => {
+/**
+ * Unit tests for the Stellar Identity SDK client construction using a mocked
+ * Soroban RPC transport.
+ *
+ * These are NOT network integration tests: stellar-sdk is fully mocked, so no
+ * contract call, signature, or network request is ever made. The real
+ * testnet end-to-end harness lives in scripts/run-testnet-e2e.ts and is run
+ * against Stellar testnet in CI (see .github/workflows/testnet-e2e.yml).
+ *
+ * The single suite that claims network integration is
+ * sdk/src/__tests__/integration/testnet.integration.test.ts; it is skipped by
+ * default unless SDK_INTEGRATION=1 is set.
+ */
+
+describe('SDK client construction with mocked Soroban RPC transport (unit)', () => {
   const config: StellarIdentityConfig = {
     network: 'testnet',
     contracts: {

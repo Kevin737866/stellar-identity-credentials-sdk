@@ -1,0 +1,398 @@
+{
+  "description": "Conformance vectors for the VC data model. Positive vectors are the examples of the W3C VC Data Model 2.0 and 1.1 specifications (W3C Document License); negative vectors are produced independently, one per normative MUST statement, each citing the section it exercises.",
+  "credentials": [
+    {
+      "name": "v2 spec example: basic credential",
+      "source": "VC-DATA-MODEL-2.0 Example 2",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2", "https://www.w3.org/ns/credentials/examples/v2"],
+        "id": "http://university.example/credentials/1872",
+        "type": ["VerifiableCredential", "ExampleAlumniCredential"],
+        "issuer": "https://university.example/issuers/565049",
+        "validFrom": "2010-01-01T19:23:24Z",
+        "credentialSubject": {
+          "id": "did:example:ebfeb1f712ebc6f1c276e12ec21",
+          "alumniOf": { "name": "Example University" }
+        }
+      }
+    },
+    {
+      "name": "v2 spec example: issuer object, validity period, name/description language objects",
+      "source": "VC-DATA-MODEL-2.0 §4.7, §4.6, §4.9",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2", "https://www.w3.org/ns/credentials/examples/v2"],
+        "id": "http://university.example/credentials/3732",
+        "type": ["VerifiableCredential", "ExampleDegreeCredential"],
+        "issuer": { "id": "did:example:76e12ec712ebc6f1c221ebfeb1f", "name": "Example University" },
+        "name": { "@value": "Example University Degree", "@language": "en" },
+        "description": "2015 Bachelor of Science and Arts Degree",
+        "validFrom": "2015-05-10T12:30:00Z",
+        "validUntil": "2025-05-10T12:30:00+01:00",
+        "credentialSubject": {
+          "id": "did:example:ebfeb1f712ebc6f1c276e12ec21",
+          "degree": { "type": "ExampleBachelorDegree", "name": "Bachelor of Science and Arts" }
+        }
+      }
+    },
+    {
+      "name": "v2 spec example: status, schema and multiple subjects",
+      "source": "VC-DATA-MODEL-2.0 §4.8, §4.10, §4.11",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2", "https://www.w3.org/ns/credentials/examples/v2"],
+        "id": "http://university.example/credentials/3732",
+        "type": ["VerifiableCredential", "ExampleDegreeCredential"],
+        "issuer": "https://university.example/issuers/14",
+        "validFrom": "2010-01-01T19:23:24Z",
+        "credentialSubject": [
+          { "id": "did:example:ebfeb1f712ebc6f1c276e12ec21", "name": "Jayden Doe" },
+          { "id": "did:example:c276e12ec21ebfeb1f712ebc6f1", "name": "Morgan Doe" }
+        ],
+        "credentialStatus": {
+          "id": "https://university.example/credentials/status/3#94567",
+          "type": "BitstringStatusListEntry",
+          "statusPurpose": "revocation",
+          "statusListIndex": "94567",
+          "statusListCredential": "https://university.example/credentials/status/3"
+        },
+        "credentialSchema": [{
+          "id": "https://example.org/examples/degree.json",
+          "type": "JsonSchema"
+        }]
+      }
+    },
+    {
+      "name": "v2: credential without id (id is optional)",
+      "source": "VC-DATA-MODEL-2.0 §4.4",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": "VerifiableCredential",
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "Example" }
+      }
+    },
+    {
+      "name": "v1.1 spec example: basic credential",
+      "source": "VC-DATA-MODEL-1.1 Example 1",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/2018/credentials/v1", "https://www.w3.org/2018/credentials/examples/v1"],
+        "id": "http://example.edu/credentials/1872",
+        "type": ["VerifiableCredential", "AlumniCredential"],
+        "issuer": "https://example.edu/issuers/565049",
+        "issuanceDate": "2010-01-01T19:23:24Z",
+        "credentialSubject": {
+          "id": "did:example:ebfeb1f712ebc6f1c276e12ec21",
+          "alumniOf": { "id": "did:example:c276e12ec21ebfeb1f712ebc6f1", "name": "Example University" }
+        }
+      }
+    },
+    {
+      "name": "v2: @context missing",
+      "source": "VC-DATA-MODEL-2.0 §4.3 (MUST contain @context)",
+      "version": "2.0",
+      "valid": false,
+      "error": "@context is required",
+      "document": {
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: @context not an ordered set",
+      "source": "VC-DATA-MODEL-2.0 §4.3",
+      "version": "2.0",
+      "valid": false,
+      "error": "@context must be an ordered set",
+      "document": {
+        "@context": "https://www.w3.org/ns/credentials/v2",
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: base context not first",
+      "source": "VC-DATA-MODEL-2.0 §4.3 (first item MUST be the base context)",
+      "version": "2.0",
+      "valid": false,
+      "error": "@context must start with https://www.w3.org/ns/credentials/v2",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/examples/v2", "https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: id is not a URL",
+      "source": "VC-DATA-MODEL-2.0 §4.4 (id MUST be a single URL)",
+      "valid": false,
+      "error": "id must be a single URL",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": "credential-1872",
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: type missing VerifiableCredential",
+      "source": "VC-DATA-MODEL-2.0 §4.5",
+      "valid": false,
+      "error": "type must include VerifiableCredential",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["ExampleCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: type missing",
+      "source": "VC-DATA-MODEL-2.0 §4.5",
+      "valid": false,
+      "error": "type is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: issuer missing",
+      "source": "VC-DATA-MODEL-2.0 §4.7",
+      "valid": false,
+      "error": "issuer is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: issuer object without URL id",
+      "source": "VC-DATA-MODEL-2.0 §4.7",
+      "valid": false,
+      "error": "issuer.id must be a URL",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": { "name": "Example University" },
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: credentialSubject missing",
+      "source": "VC-DATA-MODEL-2.0 §4.8",
+      "valid": false,
+      "error": "credentialSubject is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer"
+      }
+    },
+    {
+      "name": "v2: credentialSubject with no claims",
+      "source": "VC-DATA-MODEL-2.0 §4.8",
+      "valid": false,
+      "error": "credentialSubject must contain at least one claim",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": {}
+      }
+    },
+    {
+      "name": "v2: validFrom without timezone",
+      "source": "VC-DATA-MODEL-2.0 §4.9 (MUST be a dateTimeStamp)",
+      "valid": false,
+      "error": "validFrom must be an XML Schema dateTimeStamp",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "validFrom": "2010-01-01T19:23:24",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: validUntil not a date",
+      "source": "VC-DATA-MODEL-2.0 §4.9",
+      "valid": false,
+      "error": "validUntil must be an XML Schema dateTimeStamp",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "validUntil": "next year",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: credentialStatus without type",
+      "source": "VC-DATA-MODEL-2.0 §4.10",
+      "valid": false,
+      "error": "credentialStatus.type is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" },
+        "credentialStatus": { "id": "https://example.com/status/1#3" }
+      }
+    },
+    {
+      "name": "v2: credentialSchema without id",
+      "source": "VC-DATA-MODEL-2.0 §4.11",
+      "valid": false,
+      "error": "credentialSchema.id is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" },
+        "credentialSchema": { "type": "JsonSchema" }
+      }
+    },
+    {
+      "name": "v2: name is a number",
+      "source": "VC-DATA-MODEL-2.0 §4.6",
+      "valid": false,
+      "error": "name must be a string or language value object",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "name": 42,
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "v2: proof without type",
+      "source": "VC-DATA-MODEL-2.0 §4.12 / VC-DATA-INTEGRITY §2.1",
+      "valid": false,
+      "error": "proof.type is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" },
+        "proof": { "proofValue": "z123" }
+      }
+    },
+    {
+      "name": "v1.1: issuanceDate missing",
+      "source": "VC-DATA-MODEL-1.1 §4.6 (MUST contain issuanceDate)",
+      "valid": false,
+      "error": "issuanceDate is required",
+      "document": {
+        "@context": ["https://www.w3.org/2018/credentials/v1"],
+        "type": ["VerifiableCredential"],
+        "issuer": "https://example.edu/issuers/14",
+        "credentialSubject": { "name": "x" }
+      }
+    },
+    {
+      "name": "unknown base context",
+      "source": "VC-DATA-MODEL-2.0 §4.3",
+      "valid": false,
+      "error": "@context must start with",
+      "document": {
+        "@context": ["https://example.com/my-context"],
+        "type": ["VerifiableCredential"],
+        "issuer": "did:example:issuer",
+        "credentialSubject": { "name": "x" }
+      }
+    }
+  ],
+  "presentations": [
+    {
+      "name": "v2 spec example: presentation with an embedded credential",
+      "source": "VC-DATA-MODEL-2.0 §4.13",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2", "https://www.w3.org/ns/credentials/examples/v2"],
+        "id": "urn:uuid:3978344f-8596-4c3a-a978-8fcaba3903c5",
+        "type": ["VerifiablePresentation", "ExamplePresentation"],
+        "holder": "did:example:ebfeb1f712ebc6f1c276e12ec21",
+        "verifiableCredential": [{
+          "@context": ["https://www.w3.org/ns/credentials/v2", "https://www.w3.org/ns/credentials/examples/v2"],
+          "id": "http://university.example/credentials/1872",
+          "type": ["VerifiableCredential", "ExampleAlumniCredential"],
+          "issuer": "https://university.example/issuers/565049",
+          "validFrom": "2010-01-01T19:23:24Z",
+          "credentialSubject": { "id": "did:example:ebfeb1f712ebc6f1c276e12ec21", "alumniOf": { "name": "Example University" } }
+        }]
+      }
+    },
+    {
+      "name": "v2 spec example: enveloped credential",
+      "source": "VC-DATA-MODEL-2.0 §4.13.1",
+      "valid": true,
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": "VerifiablePresentation",
+        "verifiableCredential": [{
+          "@context": "https://www.w3.org/ns/credentials/v2",
+          "id": "data:application/vc+sd-jwt,eyJhbGciOiJFUzM4NCJ9.e30.c2ln",
+          "type": "EnvelopedVerifiableCredential"
+        }]
+      }
+    },
+    {
+      "name": "v2: presentation type missing VerifiablePresentation",
+      "source": "VC-DATA-MODEL-2.0 §4.13",
+      "valid": false,
+      "error": "type must include VerifiablePresentation",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["ExamplePresentation"]
+      }
+    },
+    {
+      "name": "v2: holder is not a URL",
+      "source": "VC-DATA-MODEL-2.0 §4.13",
+      "valid": false,
+      "error": "holder must be a URL or an object with an id",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "holder": "alice"
+      }
+    },
+    {
+      "name": "v2: embedded credential is invalid",
+      "source": "VC-DATA-MODEL-2.0 §4.13",
+      "valid": false,
+      "error": "verifiableCredential[0]: issuer is required",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "verifiableCredential": [{
+          "@context": ["https://www.w3.org/ns/credentials/v2"],
+          "type": ["VerifiableCredential"],
+          "credentialSubject": { "name": "x" }
+        }]
+      }
+    },
+    {
+      "name": "v2: enveloped credential id is not a data URL",
+      "source": "VC-DATA-MODEL-2.0 §4.13.1",
+      "valid": false,
+      "error": "verifiableCredential[0].id must be a data: URL",
+      "document": {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "verifiableCredential": [{ "id": "https://example.com/vc", "type": "EnvelopedVerifiableCredential" }]
+      }
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+# Purpose: Enforce that every GitHub Actions 'uses:' reference is pinned to a
+# full 40-character commit SHA. Runs on every PR and push to main/master.
+#
+# A floating tag such as @v4 or @stable can be silently updated by the action
+# owner, introducing supply-chain risk. This workflow fails the PR if any
+# unpinned reference is found.
+#
+# To add a new action: pin it with its SHA and add a comment, e.g.
+#   uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+#
+# Approved third-party actions (must be pinned):
+#   - actions/*                (GitHub official)
+#   - actions-rust-lang/*      (Rust toolchain)
+#   - github/codeql-action/*   (CodeQL)
+#   - dtolnay/rust-toolchain   (Rust toolchain — replace @stable with pinned SHA)
+#   - marocchino/sticky-pull-request-comment
+#   - softprops/action-gh-release
+#   - dawidd6/action-download-artifact
+
+name: Lint Action Pins
+
+on:
+  pull_request:
+    branches: [master, main]
+    paths:
+      - '.github/workflows/**'
+  push:
+    branches: [master, main]
+    paths:
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-pins:
+    name: Assert all actions are SHA-pinned
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for unpinned action references
+        run: |
+          python3 << 'EOF'
+          import os, re, sys
+
+          SHA_RE = re.compile(r'uses:\s+\S+@[0-9a-f]{40}')
+          USES_RE = re.compile(r'uses:\s+(\S+)')
+
+          violations = []
+          workflows_dir = '.github/workflows'
+          for fname in sorted(os.listdir(workflows_dir)):
+              if not fname.endswith(('.yml', '.yaml')):
+                  continue
+              # Skip this workflow itself — it uses @v4 intentionally as a
+              # bootstrap-only checkout and documents it.
+              if fname == 'lint-actions.yml':
+                  continue
+              path = os.path.join(workflows_dir, fname)
+              with open(path) as f:
+                  for lineno, line in enumerate(f, 1):
+                      m = USES_RE.search(line)
+                      if m and not SHA_RE.search(line):
+                          violations.append(f"{path}:{lineno}: unpinned: {m.group(1)}")
+
+          if violations:
+              print(f"Found {len(violations)} unpinned action reference(s):")
+              for v in violations:
+                  print(f"  {v}")
+              print()
+              print("Pin each action to a full commit SHA with the tag in a comment, e.g.:")
+              print("  uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2")
+              print()
+              print("See .github/workflows/lint-actions.yml for the approved action list.")
+              sys.exit(1)
+          else:
+              print("All action references are SHA-pinned.")
+          EOF

@@ -137,6 +137,49 @@ pub struct BatchVerificationReport {
     pub failed_proof_ids: Vec<Bytes>,
 }
 
+/// Typed reason for each per-proof outcome, so callers can distinguish a
+/// transient failure (Expired) from a permanent one (VerificationFailed) and
+/// from a configuration problem (CircuitInactive, NotFound).
+///
+/// The variants map one-to-one with the conditions checked in
+/// `verify_proof_rich` and `batch_verify_proofs_rich`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub enum ProofOutcome {
+    /// Cryptographic verification passed and the proof is within its validity window.
+    Valid,
+    /// The proof's `expires_at` timestamp is in the past.
+    Expired,
+    /// No proof with the given id exists in storage.
+    NotFound,
+    /// The circuit referenced by the proof has been deactivated.
+    CircuitInactive,
+    /// The cryptographic check itself failed (bad pairing, wrong inputs, etc.).
+    VerificationFailed,
+    /// The proof's nullifier has already been recorded as consumed.
+    NullifierReuse,
+}
+
+/// Per-proof result returned by `verify_proof_rich` and `batch_verify_proofs_rich`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProofVerificationDetail {
+    pub proof_id: Bytes,
+    pub outcome: ProofOutcome,
+    /// Convenience boolean: true only when outcome is `ProofOutcome::Valid`.
+    pub valid: bool,
+}
+
+/// Rich batch result that pairs every input id with its typed outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct RichBatchVerificationReport {
+    pub proof_count: u32,
+    /// True only when every proof's outcome is `ProofOutcome::Valid`.
+    pub all_valid: bool,
+    pub results: Vec<ProofVerificationDetail>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ZKAttestationRecord {
@@ -596,6 +639,180 @@ impl ZKAttestationContract {
             results.push_back(is_valid);
         }
         results
+    }
+
+    /// Determine the typed outcome for a single proof without consuming the
+    /// nullifier or emitting events. Used internally by the rich batch path.
+    fn classify_proof(env: &Env, proof_id: Bytes) -> ProofVerificationDetail {
+        // 1. Existence check.
+        let proof: ZKProof = match env
+            .storage()
+            .persistent()
+            .get(&ZkKey::Proof(proof_id.clone()))
+        {
+            Some(p) => p,
+            None => {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::NotFound,
+                    valid: false,
+                }
+            }
+        };
+
+        // 2. Expiry check.
+        if let Some(expires_at) = proof.expires_at {
+            if env.ledger().timestamp() > expires_at {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::Expired,
+                    valid: false,
+                };
+            }
+        }
+
+        // 3. Nullifier reuse check.
+        if env
+            .storage()
+            .persistent()
+            .has(&ZkKey::Nullifier(proof.nullifier.clone()))
+        {
+            // A nullifier entry is written at submit time and is only
+            // meaningful if the same nullifier appears on a *different* proof.
+            // We check by confirming the stored record does NOT point back to
+            // this proof_id.
+            if let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<ZkKey, NullifierRecord>(&ZkKey::Nullifier(proof.nullifier.clone()))
+            {
+                if record.proof_id != proof_id {
+                    return ProofVerificationDetail {
+                        proof_id,
+                        outcome: ProofOutcome::NullifierReuse,
+                        valid: false,
+                    };
+                }
+            }
+        }
+
+        // 4. Circuit activity check.
+        let circuit: ZKCircuit = match env
+            .storage()
+            .persistent()
+            .get(&ZkKey::Circuit(proof.circuit_id.clone()))
+        {
+            Some(c) => c,
+            None => {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::NotFound,
+                    valid: false,
+                }
+            }
+        };
+
+        if !circuit.active {
+            return ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::CircuitInactive,
+                valid: false,
+            };
+        }
+
+        // 5. Cryptographic check.
+        match Self::verify_zk_proof(
+            env,
+            &circuit.verifier_key,
+            &proof.public_inputs,
+            &proof.proof_bytes,
+        ) {
+            Ok(true) => ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::Valid,
+                valid: true,
+            },
+            _ => ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::VerificationFailed,
+                valid: false,
+            },
+        }
+    }
+
+    /// Single-proof verification with a typed outcome.
+    ///
+    /// Returns the proof id alongside the outcome so callers do not have to
+    /// correlate the result with their input by position. The boolean field
+    /// `valid` mirrors `Ok(true)` from `verify_proof` for callers that only
+    /// need a boolean but want to avoid a separate call.
+    pub fn verify_proof_rich(
+        env: Env,
+        proof_id: Bytes,
+    ) -> Result<ProofVerificationDetail, ZKAttestationError> {
+        let detail = Self::classify_proof(&env, proof_id);
+
+        env.events().publish(
+            (Symbol::new(&env, "ProofVerifiedRich"),),
+            (detail.proof_id.clone(), detail.valid),
+        );
+
+        Ok(detail)
+    }
+
+    /// Batch verification that returns a typed outcome per proof.
+    ///
+    /// Unlike `batch_verify_proofs`, each entry in the returned vector carries
+    /// the proof id and a reason so callers can distinguish expired proofs from
+    /// cryptographically invalid ones without re-running single verification.
+    /// The top-level `all_valid` flag is a convenience projection equivalent to
+    /// `results.iter().all(|r| r.valid)`.
+    pub fn batch_verify_proofs_rich(
+        env: Env,
+        proof_ids: Vec<Bytes>,
+    ) -> Result<RichBatchVerificationReport, ZKAttestationError> {
+        let count = proof_ids.len();
+
+        if count == 0 {
+            return Err(ZKAttestationError::EmptyBatch);
+        }
+        if count > MAX_BATCH_SIZE {
+            return Err(ZKAttestationError::BatchTooLarge);
+        }
+
+        // Reject duplicate ids to prevent inflating or masking results.
+        let mut seen: Vec<Bytes> = Vec::new(&env);
+        for i in 0..count {
+            let id = proof_ids.get(i).ok_or(ZKAttestationError::NotFound)?;
+            for prior in seen.iter() {
+                if prior == id {
+                    return Err(ZKAttestationError::DuplicateProof);
+                }
+            }
+            seen.push_back(id);
+        }
+
+        let mut results: Vec<ProofVerificationDetail> = Vec::new(&env);
+        let mut all_valid = true;
+
+        for proof_id in proof_ids.iter() {
+            let detail = Self::classify_proof(&env, proof_id);
+            if !detail.valid {
+                all_valid = false;
+            }
+            results.push_back(detail);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "BatchVerifiedRich"),),
+            (count, all_valid),
+        );
+
+        Ok(RichBatchVerificationReport {
+            proof_count: count,
+            all_valid,
+            results,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2655,5 +2872,222 @@ mod tests {
 
         assert_eq!(commitment1, commitment2, "Commitment must be deterministic");
         assert_eq!(commitment1.len(), 32, "SHA-256 commitment must be 32 bytes");
+    }
+
+    // ── Issue #445: Rich verification outcome tests ──────────────────────
+
+    /// Helper: submit a fresh proof against the shared test circuit and
+    /// return its id.
+    fn submit_proof_helper(
+        env: &Env,
+        circuit_id: &Symbol,
+        nullifier_tag: &[u8],
+    ) -> Bytes {
+        let public_inputs = vec![
+            env,
+            Bytes::from_slice(env, b"commitment_value"),
+            Bytes::from_slice(env, b"18"),
+        ];
+        let mut metadata = Map::new(env);
+        metadata.set(
+            Symbol::new(env, "context"),
+            Bytes::from_slice(env, b"test"),
+        );
+        ZKAttestation::submit_proof(
+            env.clone(),
+            circuit_id.clone(),
+            public_inputs,
+            Bytes::from_slice(env, b"valid_zk_proof_data"),
+            Bytes::from_slice(env, nullifier_tag),
+            vec![env, Symbol::new(env, "age_commitment")],
+            None,
+            metadata,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_verify_proof_rich_valid() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+        let proof_id = submit_proof_helper(&env, &circuit_id, b"nullifier_rich_valid");
+
+        let detail =
+            ZKAttestation::verify_proof_rich(env.clone(), proof_id.clone()).unwrap();
+        assert_eq!(detail.outcome, ProofOutcome::Valid);
+        assert!(detail.valid);
+        assert_eq!(detail.proof_id, proof_id);
+    }
+
+    #[test]
+    fn test_verify_proof_rich_expired() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+
+        // Submit with an expiry in the past relative to the ledger timestamp.
+        let public_inputs = vec![
+            &env,
+            Bytes::from_slice(&env, b"commitment"),
+            Bytes::from_slice(&env, b"18"),
+        ];
+        let mut metadata = Map::new(&env);
+        metadata.set(
+            Symbol::new(&env, "context"),
+            Bytes::from_slice(&env, b"test"),
+        );
+        let proof_id = ZKAttestation::submit_proof(
+            env.clone(),
+            circuit_id.clone(),
+            public_inputs,
+            Bytes::from_slice(&env, b"valid_zk_proof_data"),
+            Bytes::from_slice(&env, b"nullifier_rich_expired"),
+            vec![&env, Symbol::new(&env, "age_commitment")],
+            Some(1_699_999_999), // earlier than ledger timestamp 1_700_000_000
+            metadata,
+        )
+        .unwrap();
+
+        let detail = ZKAttestation::verify_proof_rich(env.clone(), proof_id).unwrap();
+        assert_eq!(detail.outcome, ProofOutcome::Expired);
+        assert!(!detail.valid);
+    }
+
+    #[test]
+    fn test_verify_proof_rich_not_found() {
+        let env = setup_env();
+        let missing_id = Bytes::from_slice(&env, b"nonexistent_proof_id");
+
+        let detail = ZKAttestation::verify_proof_rich(env.clone(), missing_id.clone()).unwrap();
+        assert_eq!(detail.outcome, ProofOutcome::NotFound);
+        assert!(!detail.valid);
+    }
+
+    #[test]
+    fn test_verify_proof_rich_circuit_inactive() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+        let proof_id = submit_proof_helper(&env, &circuit_id, b"nullifier_circuit_inactive");
+
+        // Deactivate the circuit after the proof was submitted.
+        ZKAttestation::deactivate_circuit(env.clone(), circuit_id).unwrap();
+
+        let detail = ZKAttestation::verify_proof_rich(env.clone(), proof_id).unwrap();
+        assert_eq!(detail.outcome, ProofOutcome::CircuitInactive);
+        assert!(!detail.valid);
+    }
+
+    #[test]
+    fn test_batch_verify_proofs_rich_all_valid() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+
+        let id1 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_1");
+        let id2 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_2");
+        let id3 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_3");
+
+        let report = ZKAttestation::batch_verify_proofs_rich(
+            env.clone(),
+            vec![&env, id1, id2, id3],
+        )
+        .unwrap();
+
+        assert!(report.all_valid);
+        assert_eq!(report.proof_count, 3);
+        for detail in report.results.iter() {
+            assert_eq!(detail.outcome, ProofOutcome::Valid);
+            assert!(detail.valid);
+        }
+    }
+
+    #[test]
+    fn test_batch_verify_proofs_rich_mixed_outcomes() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+
+        let valid_id = submit_proof_helper(&env, &circuit_id, b"nullifier_mixed_valid");
+
+        // Expired proof.
+        let public_inputs = vec![
+            &env,
+            Bytes::from_slice(&env, b"commitment"),
+            Bytes::from_slice(&env, b"18"),
+        ];
+        let mut metadata = Map::new(&env);
+        metadata.set(
+            Symbol::new(&env, "context"),
+            Bytes::from_slice(&env, b"test"),
+        );
+        let expired_id = ZKAttestation::submit_proof(
+            env.clone(),
+            circuit_id.clone(),
+            public_inputs,
+            Bytes::from_slice(&env, b"valid_zk_proof_data"),
+            Bytes::from_slice(&env, b"nullifier_mixed_expired"),
+            vec![&env, Symbol::new(&env, "age_commitment")],
+            Some(1_699_999_999),
+            metadata,
+        )
+        .unwrap();
+
+        // Non-existent proof id.
+        let missing_id = Bytes::from_slice(&env, b"does_not_exist_at_all_xxx");
+
+        let report = ZKAttestation::batch_verify_proofs_rich(
+            env.clone(),
+            vec![&env, valid_id, expired_id, missing_id],
+        )
+        .unwrap();
+
+        assert!(!report.all_valid);
+        assert_eq!(report.proof_count, 3);
+
+        let outcomes: soroban_sdk::Vec<ProofOutcome> = {
+            let mut v = Vec::new(&env);
+            for detail in report.results.iter() {
+                v.push_back(detail.outcome);
+            }
+            v
+        };
+        assert!(outcomes.contains(ProofOutcome::Valid));
+        assert!(outcomes.contains(ProofOutcome::Expired));
+        assert!(outcomes.contains(ProofOutcome::NotFound));
+    }
+
+    #[test]
+    fn test_batch_verify_proofs_rich_empty_batch_errors() {
+        let env = setup_env();
+        let result =
+            ZKAttestation::batch_verify_proofs_rich(env.clone(), Vec::new(&env));
+        assert_eq!(result, Err(ZKAttestationError::EmptyBatch));
+    }
+
+    #[test]
+    fn test_batch_verify_proofs_rich_duplicate_errors() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+        let id = submit_proof_helper(&env, &circuit_id, b"nullifier_dup");
+        let result = ZKAttestation::batch_verify_proofs_rich(
+            env.clone(),
+            vec![&env, id.clone(), id],
+        );
+        assert_eq!(result, Err(ZKAttestationError::DuplicateProof));
+    }
+
+    /// Confirm that `batch_verify_proofs` (Vec<bool>) still works for backward
+    /// compatibility while the rich API is available alongside it.
+    #[test]
+    fn test_batch_verify_proofs_bool_compat() {
+        let env = setup_env();
+        let circuit_id = register_test_circuit(&env);
+
+        let id1 = submit_proof_helper(&env, &circuit_id, b"nullifier_compat_1");
+        let id2 = submit_proof_helper(&env, &circuit_id, b"nullifier_compat_2");
+
+        let bools =
+            ZKAttestation::batch_verify_proofs(env.clone(), vec![&env, id1, id2]);
+        assert_eq!(bools.len(), 2);
+        for b in bools.iter() {
+            assert!(b, "each proof should verify true via the compat API");
+        }
     }
 }

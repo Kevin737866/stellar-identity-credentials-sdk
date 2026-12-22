@@ -15,11 +15,15 @@
     "./package.json": "./package.json"
   },
   "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "bin": {
-    "stellar-identity": "./cli/index.js"
+    "stellar-identity": "./dist/cli/index.js"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && npm run build:cli",
+    "build:cli": "tsc --project cli/tsconfig.json",
     "build:cjs": "tsup --format cjs",
     "build:esm": "tsup --format esm",
     "build:types": "tsc --emitDeclarationOnly --outDir dist",
@@ -64,7 +68,7 @@
   "dependencies": {
     "@albedo-link/intent": "^0.13.0",
     "@types/snarkjs": "^0.7.9",
-    "axios": "^1.6.0",
+    "axios": "^1.8.2",
     "bs58": "^5.0.0",
     "crypto-js": "^4.2.0",
     "did-jwt": "^7.2.3",
@@ -93,8 +97,9 @@
   },
   "files": [
     "dist/**/*",
-    "cli/**/*",
     "docs/cli-guide.md",
+    "docs/vc-data-model-conformance.md",
+    "sdk/contexts/*.jsonld",
     "README.md",
     "LICENSE"
   ],
