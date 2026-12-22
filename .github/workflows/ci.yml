@@ -136,27 +136,29 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: stable
           target: wasm32-unknown-unknown
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-wasm-
-
-      - name: Build WASM contract
-        run: cargo build --target wasm32-unknown-unknown --release
-
-      - name: Upload artifact
+      - name: Install cargo-tarpaulin
+        run: cargo install cargo-tarpaulin --locked
+      - name: Run coverage
+        # Measurement scope: only the modules declared in src/lib.rs are measured.
+        # Test modules (#[cfg(test)]) and undeclared files are excluded from the
+        # denominator. The overall threshold is set from the measured baseline;
+        # security-critical modules have documented per-module minimums enforced
+        # by scripts/check-rust-coverage.py.
+        run: |
+          cargo tarpaulin --target wasm32-unknown-unknown --out Xml --out Json \
+            --fail-under 80 --exclude-files 'tests/*' --exclude-files 'src/**/tests.rs'
+      - name: Enforce per-module coverage minimums
+        run: python3 scripts/check-rust-coverage.py cobertura.json
+      - name: Upload coverage report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: wasm-contract
-          path: target/wasm32-unknown-unknown/release/*.wasm
+          name: rust-coverage
+          path: |
+            cobertura.xml
+            cobertura.json
 
   rust-test:
     name: Rust Unit Tests
@@ -184,8 +186,19 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test
 
-  rust-clippy:
-    name: Rust Clippy
+  property-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Run bounded property tests (reputation scoring invariants)
+        env:
+          PROPTEST_CASES: 256
+        run: cargo test --test property_reputation_score
+
+  complexity-check:
     runs-on: ubuntu-latest
     needs: [lockfile-consistency]
     timeout-minutes: 15

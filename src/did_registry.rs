@@ -3,6 +3,7 @@ use soroban_sdk::{
 };
 
 use crate::contract_upgrade;
+use crate::pause;
 use crate::rate_limiter::{check_rate_limit, defaults};
 use crate::{DIDDocument, Service, VerificationMethod};
 
@@ -87,6 +88,9 @@ pub enum DIDRegistryError {
     AlreadyInitialized = 10,
     /// Requested cache TTL is outside the supported range.
     InvalidCacheTtl = 11,
+    /// The contract is paused for an emergency; state-changing entry points
+    /// are disabled until it is unpaused (see [`crate::pause`]).
+    ContractPaused = 12,
 }
 
 #[contract]
@@ -110,6 +114,7 @@ impl DIDRegistry {
     /// - `did_id` must start with `"did:stellar:"` and be ≤ 256 bytes.
     /// - Duplicate registrations are rejected with [`DIDRegistryError::AlreadyExists`].
     /// - Verification method IDs are capped at 128 bytes; service IDs/endpoints at 128/512 bytes.
+    /// - Disabled while the contract is paused ([`DIDRegistryError::ContractPaused`]).
     ///
     /// # Emits
     /// `DIDCreated` event with `(did_id, controller)`.
@@ -120,6 +125,7 @@ impl DIDRegistry {
         verification_methods: Vec<VerificationMethod>,
         services: Vec<Service>,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         // Rate limit: max 5 DID creations per controller per 300 seconds
@@ -187,6 +193,8 @@ impl DIDRegistry {
     /// purely read-only call and is still usable inside simulations; populate
     /// the cache with [`DIDRegistry::cache_did_doc`].
     ///
+    /// Read-only: remains available while the contract is paused.
+    ///
     /// Returns [`DIDRegistryError::NotFound`] if the DID does not exist.
     pub fn resolve_did(env: Env, did: Bytes) -> Result<DIDDocument, DIDRegistryError> {
         if let Some(doc) = Self::read_cached_doc(&env, &did) {
@@ -201,13 +209,16 @@ impl DIDRegistry {
 
     /// Update verification methods and/or services for the caller's DID.
     ///
-    /// Fails if the DID has been deactivated or if the caller is not the controller.
+    /// Fails if the DID has been deactivated, if the caller is not the
+    /// controller, or if the contract is paused
+    /// ([`DIDRegistryError::ContractPaused`]).
     pub fn update_did(
         env: Env,
         controller: Address,
         verification_methods: Option<Vec<VerificationMethod>>,
         services: Option<Vec<Service>>,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -251,8 +262,10 @@ impl DIDRegistry {
     ///
     /// # Security note
     /// Only the controller can deactivate. An already-deactivated DID returns
-    /// [`DIDRegistryError::AlreadyDeactivated`].
+    /// [`DIDRegistryError::AlreadyDeactivated`]. Disabled while the contract is
+    /// paused ([`DIDRegistryError::ContractPaused`]).
     pub fn deactivate_did(env: Env, controller: Address) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -291,6 +304,7 @@ impl DIDRegistry {
         controller: Address,
         authentication_method: Bytes,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -326,6 +340,7 @@ impl DIDRegistry {
         controller: Address,
         authentication_method: Bytes,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -370,6 +385,9 @@ impl DIDRegistry {
         Ok(())
     }
 
+    /// Verify a signature against the DID's first verification method.
+    ///
+    /// Read-only: remains available while the contract is paused.
     pub fn verify_signature(
         env: Env,
         did: Bytes,
@@ -397,6 +415,9 @@ impl DIDRegistry {
         Ok(true)
     }
 
+    /// Verify a signature against a specific verification method.
+    ///
+    /// Read-only: remains available while the contract is paused.
     pub fn verify_signature_with_method(
         env: Env,
         did: Bytes,
@@ -425,10 +446,12 @@ impl DIDRegistry {
         Ok(true)
     }
 
+    /// Read-only: remains available while the contract is paused.
     pub fn did_exists(env: Env, did: Bytes) -> bool {
         env.storage().persistent().has(&DidKey::Doc(did))
     }
 
+    /// Read-only: remains available while the contract is paused.
     pub fn get_controller_did(env: Env, controller: Address) -> Option<Bytes> {
         env.storage()
             .persistent()
@@ -482,6 +505,7 @@ impl DIDRegistry {
         admin: Address,
         ttl_ledgers: u32,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         admin.require_auth();
         Self::assert_admin(&env, &admin)?;
 
@@ -519,6 +543,7 @@ impl DIDRegistry {
     /// # Emits
     /// `DIDDocumentCached` with `(did, expires_at)` when an entry is written.
     pub fn cache_did_doc(env: Env, did: Bytes) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         let doc: DIDDocument = env
             .storage()
             .persistent()
@@ -575,6 +600,23 @@ impl DIDRegistry {
     /// `CacheCleared` with `did`, only when an entry was removed.
     pub fn invalidate_cache(env: Env, did: Bytes) -> bool {
         Self::purge_cached_doc(&env, &did)
+    }
+
+    /// Fail with [`DIDRegistryError::ContractPaused`] while the emergency
+    /// pause is active.
+    ///
+    /// Every state-changing entry point calls this first. Read-only entry
+    /// points (`resolve_did`, `verify_signature`,
+    /// `verify_signature_with_method`, `did_exists`, `get_controller_did`,
+    /// `get_cached_doc`, `get_multisig_config`,
+    /// `get_pending_multisig_operation`, `get_admin`, `get_cache_ttl`, ...)
+    /// deliberately do not, so clients can still inspect state during an
+    /// emergency.
+    fn require_not_paused(env: &Env) -> Result<(), DIDRegistryError> {
+        if pause::is_paused(env) {
+            return Err(DIDRegistryError::ContractPaused);
+        }
+        Ok(())
     }
 
     fn check_did_prefix(env: &Env, did: &Bytes) -> bool {
@@ -659,6 +701,7 @@ impl DIDRegistry {
         signers: Vec<Signer>,
         threshold: u32,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         if signers.is_empty() {
@@ -718,6 +761,7 @@ impl DIDRegistry {
         controller: Address,
         signer: Signer,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -751,6 +795,7 @@ impl DIDRegistry {
         controller: Address,
         signer_address: Address,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -796,6 +841,7 @@ impl DIDRegistry {
         controller: Address,
         new_threshold: u32,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         controller.require_auth();
 
         let did: Bytes = env
@@ -828,6 +874,7 @@ impl DIDRegistry {
         did: Bytes,
         operation_data: Bytes,
     ) -> Result<Bytes, DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         creator.require_auth();
 
         let config: MultiSigConfig = env
@@ -873,6 +920,7 @@ impl DIDRegistry {
         signer: Address,
         operation_id: Bytes,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         signer.require_auth();
 
         let mut operation: PendingMultiSigOperation = env
@@ -926,6 +974,7 @@ impl DIDRegistry {
         executor: Address,
         operation_id: Bytes,
     ) -> Result<Bytes, DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         executor.require_auth();
 
         let mut operation: PendingMultiSigOperation = env
@@ -997,6 +1046,7 @@ impl DIDRegistry {
         admin: Address,
         initial_wasm_hash: BytesN<32>,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         admin.require_auth();
         if contract_upgrade::is_initialized(&env) {
             return Err(DIDRegistryError::AlreadyExists);
@@ -1012,6 +1062,7 @@ impl DIDRegistry {
         caller: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), DIDRegistryError> {
+        Self::require_not_paused(&env)?;
         caller.require_auth();
         contract_upgrade::upgrade(&env, &caller, new_wasm_hash)
             .map_err(|_| DIDRegistryError::Unauthorized)
@@ -1848,5 +1899,221 @@ mod tests {
                 .unwrap(),
             DIDRegistryError::AlreadyInitialized
         );
+    }
+
+    // ── Issue #498: emergency pause guards ──
+
+    fn pause_contract(env: &Env) {
+        pause::pause(env, &Address::generate(env), &Bytes::from_slice(env, b"emergency"));
+    }
+
+    fn unpause_contract(env: &Env) {
+        pause::unpause(env);
+    }
+
+    #[test]
+    fn test_create_did_blocked_while_paused_and_allowed_after_unpause() {
+        let env = setup_env();
+        env.mock_all_auths();
+        let client = DIDRegistryClient::new(&env, &env.register(DIDRegistry, ()));
+        let controller = Address::generate(&env);
+        let did = make_did_bytes(&env, &controller);
+        let vm = make_vm(&env, "#key-1", &[1u8; 32]);
+
+        pause_contract(&env);
+        assert_eq!(
+            client
+                .try_create_did(&controller, &did, &vec![&env, vm.clone()], &make_services(&env))
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+
+        unpause_contract(&env);
+        client.create_did(&controller, &did, &vec![&env, vm], &make_services(&env));
+        assert!(client.did_exists(&did));
+    }
+
+    #[test]
+    fn test_did_mutations_blocked_while_paused() {
+        let env = setup_env();
+        env.mock_all_auths();
+        let (client, controller, did) = setup_cached(&env);
+        let auth_method = Bytes::from_slice(&env, b"auth-key-1");
+        client.add_authentication(&controller, &auth_method);
+
+        pause_contract(&env);
+
+        assert_eq!(
+            client
+                .try_update_did(&controller, &None, &None)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_add_authentication(&controller, &auth_method)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_remove_authentication(&controller, &auth_method)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_deactivate_did(&controller)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+
+        // Reads keep working while paused.
+        let doc = client.resolve_did(&did);
+        assert!(!doc.deactivated);
+        assert!(client.did_exists(&did));
+        assert_eq!(client.get_controller_did(&controller).unwrap(), did);
+
+        unpause_contract(&env);
+        client.update_did(&controller, &None, &None);
+        client.deactivate_did(&controller);
+        assert!(client.resolve_did(&did).deactivated);
+    }
+
+    #[test]
+    fn test_multisig_mutations_blocked_while_paused() {
+        let env = setup_env();
+        env.mock_all_auths();
+        let (client, controller, did) = setup_cached(&env);
+        let signer = Address::generate(&env);
+        let signers = vec![
+            &env,
+            Signer {
+                address: controller.clone(),
+                weight: 1,
+            },
+            Signer {
+                address: signer.clone(),
+                weight: 1,
+            },
+        ];
+        client.configure_multisig(&controller, &signers, &2);
+        let op_id = client.create_multisig_operation(
+            &controller,
+            &did,
+            &Bytes::from_slice(&env, b"op-data"),
+        );
+
+        pause_contract(&env);
+
+        assert_eq!(
+            client
+                .try_configure_multisig(&controller, &signers, &2)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_add_multisig_signer(
+                    &controller,
+                    &Signer {
+                        address: Address::generate(&env),
+                        weight: 1,
+                    },
+                )
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_remove_multisig_signer(&controller, &signer)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_update_multisig_threshold(&controller, &1)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_create_multisig_operation(
+                    &controller,
+                    &did,
+                    &Bytes::from_slice(&env, b"op-data"),
+                )
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_sign_multisig_operation(&signer, &op_id)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_execute_multisig_operation(&controller, &op_id)
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+
+        // Reads keep working while paused.
+        assert!(client.get_multisig_config(&did).is_some());
+        assert!(client.get_pending_multisig_operation(&op_id).is_some());
+
+        unpause_contract(&env);
+        client.sign_multisig_operation(&signer, &op_id);
+        client.execute_multisig_operation(&controller, &op_id);
+    }
+
+    #[test]
+    fn test_cache_and_upgrade_mutations_blocked_while_paused() {
+        let env = setup_env();
+        env.mock_all_auths();
+        let (client, _, did) = setup_cached(&env);
+        let admin = bootstrap_admin(&env, &client);
+        let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+        client.init_upgrade(&admin, &wasm_hash);
+
+        pause_contract(&env);
+
+        assert_eq!(
+            client.try_set_cache_ttl(&admin, &50).unwrap_err().unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client.try_cache_did_doc(&did).unwrap_err().unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+        assert_eq!(
+            client
+                .try_upgrade(&admin, &BytesN::from_array(&env, &[8u8; 32]))
+                .unwrap_err()
+                .unwrap(),
+            DIDRegistryError::ContractPaused
+        );
+
+        // Reads keep working while paused.
+        assert_eq!(client.get_cache_ttl(), 100);
+        assert!(client.get_admin().is_some());
+
+        unpause_contract(&env);
+        client.set_cache_ttl(&admin, &50);
+        client.cache_did_doc(&did);
+        assert!(client.get_cached_doc(&did).is_some());
     }
 }

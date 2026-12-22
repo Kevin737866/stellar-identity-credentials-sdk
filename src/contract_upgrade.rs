@@ -7,6 +7,8 @@
 
 use soroban_sdk::{contracttype, Address, Bytes, BytesN, Env, Symbol, Vec};
 
+use crate::pause;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -62,6 +64,8 @@ pub enum UpgradeError {
     MigrationFailed = 3,
     /// WASM hash cannot be zero.
     InvalidWasmHash = 4,
+    /// Contract is paused; upgrades are blocked during an emergency pause.
+    ContractPaused = 5,
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +132,11 @@ pub fn upgrade(
 
     if *caller != admin {
         return Err(UpgradeError::Unauthorized);
+    }
+
+    // Respect the emergency pause: no WASM swap while paused.
+    if pause::require_not_paused(env).is_err() {
+        return Err(UpgradeError::ContractPaused);
     }
 
     // Reject zero hash
@@ -367,5 +376,29 @@ mod tests {
     fn get_wasm_hash_returns_none_without_init() {
         let env = setup_env();
         assert_eq!(get_wasm_hash(&env), None);
+    }
+
+    #[test]
+    fn upgrade_rejected_while_paused_and_allowed_after_unpause() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        init(&env, admin.clone(), default_hash(&env));
+
+        let pauser = Address::generate(&env);
+        pause::pause(&env, &pauser, Symbol::new(&env, "emergency"));
+
+        let new_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let result = upgrade(&env, &admin, new_hash.clone());
+        assert_eq!(result.unwrap_err(), UpgradeError::ContractPaused);
+        // Version must be untouched while paused.
+        assert_eq!(get_contract_version(&env), 1);
+
+        pause::unpause(&env, &pauser);
+
+        // After unpause the pause guard no longer blocks the upgrade path.
+        // (The WASM swap itself cannot run in a unit test without a deployed
+        // contract, so we only assert the pause error is gone.)
+        let result = upgrade(&env, &admin, new_hash);
+        assert_ne!(result, Err(UpgradeError::ContractPaused));
     }
 }

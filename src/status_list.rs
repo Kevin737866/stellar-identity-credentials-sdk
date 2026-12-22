@@ -13,6 +13,8 @@ use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, Bytes, Env, Symbol, Vec,
 };
 
+use crate::pause;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -91,6 +93,14 @@ pub enum StatusListError {
     InvalidSize = 6,
     /// The status list has been deactivated.
     ListDeactivated = 7,
+    /// The contract is paused by the emergency pause mechanism.
+    ContractPaused = 8,
+}
+
+impl From<pause::PauseError> for StatusListError {
+    fn from(_: pause::PauseError) -> Self {
+        StatusListError::ContractPaused
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +124,7 @@ impl BitstringStatusList {
         list_id: Bytes,
         size: u32,
     ) -> Result<(), StatusListError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
 
         if size == 0 {
@@ -194,6 +205,7 @@ impl BitstringStatusList {
         index: u32,
         revoked: bool,
     ) -> Result<(), StatusListError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
 
         let mut meta: StatusListMeta = env
@@ -326,6 +338,7 @@ impl BitstringStatusList {
         list_id: Bytes,
         min_size: u32,
     ) -> Result<u32, StatusListError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
 
         let mut meta: StatusListMeta = env
@@ -455,6 +468,7 @@ impl BitstringStatusList {
         admin: Address,
         list_id: Bytes,
     ) -> Result<(), StatusListError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
 
         let mut meta: StatusListMeta = env
@@ -764,5 +778,126 @@ mod tests {
     #[test]
     fn default_max_is_100000() {
         assert_eq!(MAX_STATUS_LIST_SIZE, 100_000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Emergency pause tests
+    // -----------------------------------------------------------------------
+
+    fn pause_contract(env: &Env) {
+        pause::pause(env, &Address::generate(env), Symbol::new(env, "emergency"));
+    }
+
+    fn unpause_contract(env: &Env) {
+        pause::unpause(env);
+    }
+
+    #[test]
+    fn paused_blocks_create_status_list() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let list_id = Bytes::from_slice(&env, b"paused-create");
+
+        pause_contract(&env);
+        let result =
+            BitstringStatusList::create_status_list(env.clone(), admin.clone(), list_id.clone(), 64);
+        assert_eq!(result.unwrap_err(), StatusListError::ContractPaused);
+
+        unpause_contract(&env);
+        BitstringStatusList::create_status_list(env, admin, list_id, 64).unwrap();
+    }
+
+    #[test]
+    fn paused_blocks_set_status_and_update_entry() {
+        let env = setup_env();
+        let (admin, list_id) = bootstrap(&env);
+
+        pause_contract(&env);
+        let result =
+            BitstringStatusList::set_status(env.clone(), admin.clone(), list_id.clone(), 1, true);
+        assert_eq!(result.unwrap_err(), StatusListError::ContractPaused);
+
+        let result = BitstringStatusList::update_status_list_entry(
+            env.clone(),
+            admin.clone(),
+            list_id.clone(),
+            1,
+            true,
+        );
+        assert_eq!(result.unwrap_err(), StatusListError::ContractPaused);
+
+        unpause_contract(&env);
+        BitstringStatusList::set_status(env.clone(), admin.clone(), list_id.clone(), 1, true)
+            .unwrap();
+        assert!(BitstringStatusList::get_status(env, list_id, 1).unwrap());
+    }
+
+    #[test]
+    fn paused_blocks_expand_status_list() {
+        let env = setup_env();
+        let (admin, list_id) = bootstrap(&env);
+
+        pause_contract(&env);
+        let result =
+            BitstringStatusList::expand_status_list(env.clone(), admin.clone(), list_id.clone(), 4096);
+        assert_eq!(result.unwrap_err(), StatusListError::ContractPaused);
+
+        unpause_contract(&env);
+        let new_size =
+            BitstringStatusList::expand_status_list(env, admin, list_id, 4096).unwrap();
+        assert!(new_size >= 4096);
+    }
+
+    #[test]
+    fn paused_blocks_deactivate_status_list() {
+        let env = setup_env();
+        let (admin, list_id) = bootstrap(&env);
+
+        pause_contract(&env);
+        let result = BitstringStatusList::deactivate_status_list(
+            env.clone(),
+            admin.clone(),
+            list_id.clone(),
+        );
+        assert_eq!(result.unwrap_err(), StatusListError::ContractPaused);
+
+        unpause_contract(&env);
+        BitstringStatusList::deactivate_status_list(env.clone(), admin, list_id.clone()).unwrap();
+        let meta = BitstringStatusList::get_metadata(env, list_id).unwrap();
+        assert!(!meta.active);
+    }
+
+    #[test]
+    fn reads_remain_available_while_paused() {
+        let env = setup_env();
+        let (admin, list_id) = bootstrap(&env);
+
+        BitstringStatusList::set_status(env.clone(), admin.clone(), list_id.clone(), 2, true)
+            .unwrap();
+
+        pause_contract(&env);
+
+        assert!(BitstringStatusList::get_status(env.clone(), list_id.clone(), 2).unwrap());
+        assert!(BitstringStatusList::check_status_list_entry(
+            env.clone(),
+            list_id.clone(),
+            2
+        )
+        .unwrap());
+
+        let mut indices = Vec::new(&env);
+        indices.push_back(2u32);
+        indices.push_back(3u32);
+        let batch =
+            BitstringStatusList::batch_get_status(env.clone(), list_id.clone(), indices).unwrap();
+        assert!(batch.get(0).unwrap());
+        assert!(!batch.get(1).unwrap());
+
+        assert!(BitstringStatusList::get_metadata(env.clone(), list_id.clone()).is_some());
+        assert!(BitstringStatusList::get_encoded_list(env.clone(), list_id.clone()).is_ok());
+        assert_eq!(
+            BitstringStatusList::get_issuer_lists(env.clone(), admin).len(),
+            1
+        );
     }
 }
