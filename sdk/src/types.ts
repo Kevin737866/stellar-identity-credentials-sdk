@@ -581,6 +581,59 @@ export interface ZKVerificationResult {
   expiresAt?: number;
 }
 
+/**
+ * Typed reason for a proof verification outcome.
+ *
+ * - `valid`              — cryptographic check passed and the proof is within
+ *                          its validity window.
+ * - `expired`            — the proof's `expiresAt` timestamp is in the past
+ *                          (transient: the underlying credential may still be
+ *                          re-issued).
+ * - `not_found`          — no proof with this id exists on-chain.
+ * - `circuit_inactive`   — the circuit referenced by the proof has been
+ *                          deactivated by its owner.
+ * - `verification_failed`— the cryptographic check itself failed (bad pairing,
+ *                          wrong public inputs, etc.).
+ * - `nullifier_reuse`    — the proof's nullifier is already recorded as
+ *                          consumed by a different proof (replay attempt).
+ */
+export type ProofOutcomeKind =
+  | 'valid'
+  | 'expired'
+  | 'not_found'
+  | 'circuit_inactive'
+  | 'verification_failed'
+  | 'nullifier_reuse';
+
+/**
+ * Per-proof result with a typed outcome.
+ *
+ * The `valid` boolean is a convenience projection of `outcome === 'valid'` so
+ * existing code that only checks truthiness keeps working without changes.
+ */
+export interface RichVerificationResult {
+  proofId: string;
+  outcome: ProofOutcomeKind;
+  /** Convenience flag: true only when outcome is 'valid'. */
+  valid: boolean;
+  verifiedAt: number;
+}
+
+/**
+ * Result of a rich batch verification call.
+ *
+ * `allValid` is true only when every entry in `results` has `valid === true`,
+ * mirroring the boolean projection for callers that need only a single verdict.
+ */
+export interface BatchProofVerificationResult {
+  proofCount: number;
+  /** True only when every proof's outcome is 'valid'. */
+  allValid: boolean;
+  results: RichVerificationResult[];
+  /** Convenience boolean projection kept for backward-compat consumers. */
+  asBoolean(): boolean[];
+}
+
 // ---- Selective Disclosure Types (#111) ----
 
 export interface PredicateInfo {
