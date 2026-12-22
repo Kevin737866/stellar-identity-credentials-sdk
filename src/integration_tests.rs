@@ -5,6 +5,10 @@ use soroban_sdk::{
     vec, Address, Bytes, BytesN, Env, Map, Symbol, Vec,
 };
 
+use crate::contract_upgrade::{
+    ContractUpgrade, StorageLayout, UpgradeError, UpgradeRecord,
+};
+
 use crate::{
     compliance_filter::ComplianceFilter,
     credential_issuer::CredentialIssuer,
@@ -844,4 +848,220 @@ fn test_presentation_validation_errors() {
     );
     assert!(req_result.is_err());
     assert_eq!(req_result.unwrap_err(), PresentationError::InvalidFormat);
+}
+
+// =========================================================================
+// Test 10: Upgrade preserves stored identity data
+// =========================================================================
+
+/// Representative pre-upgrade state written before the WASM swap.
+struct PreUpgradeState {
+    did: Bytes,
+    credential_id: Bytes,
+    status_list_source: Bytes,
+    proof_id: Bytes,
+    reputation_user: Address,
+    reputation_score: u32,
+}
+
+fn seed_pre_upgrade_state(env: &Env) -> PreUpgradeState {
+    let controller = new_address(env);
+    let issuer = new_address(env);
+    let subject = new_address(env);
+
+    // DID document
+    let did = make_did_bytes(env, &controller);
+    DIDRegistry::create_did(
+        env.clone(),
+        controller.clone(),
+        did.clone(),
+        make_vm_vec(env, soroban_sdk::vec![env, make_vm(env, "#key-1", &[7u8; 32])]),
+        make_services(env),
+    )
+    .unwrap();
+
+    // Credential
+    let credential_id = CredentialIssuer::issue_credential(
+        env.clone(),
+        issuer.clone(),
+        subject.clone(),
+        soroban_sdk::vec![env, Bytes::from_slice(env, b"KYCCredential")],
+        make_claims(env),
+        None,
+        Bytes::from_slice(env, b"proof"),
+    )
+    .unwrap();
+
+    // Status list entry (sanctions list + entry)
+    let status_list_source = Bytes::from_slice(env, b"UPGRADE_LIST");
+    ComplianceFilter::update_sanctions_list(
+        env.clone(),
+        issuer.clone(),
+        status_list_source.clone(),
+        BytesN::from_array(env, &[9u8; 32]),
+        1,
+    )
+    .unwrap();
+    ComplianceFilter::add_to_sanctions_list(
+        env.clone(),
+        issuer.clone(),
+        status_list_source.clone(),
+        subject.clone(),
+        Bytes::from_slice(env, b"listed"),
+        Bytes::from_slice(env, b"US"),
+    )
+    .unwrap();
+
+    // ZK proof record
+    let circuit_id = Symbol::new(env, "upgrade_circuit");
+    ZKAttestation::register_circuit(
+        env.clone(),
+        circuit_id.clone(),
+        Bytes::from_slice(env, b"Upgrade Circuit"),
+        Bytes::from_slice(env, b"Circuit used for upgrade tests"),
+        Bytes::from_slice(env, b"test_verifier_key_32_bytes_long!"),
+        1,
+        1,
+        CircuitType::RangeProof,
+        soroban_sdk::vec![env, Symbol::new(env, "age_commitment")],
+    )
+    .unwrap();
+    let proof_id = ZKAttestation::submit_proof(
+        env.clone(),
+        circuit_id,
+        soroban_sdk::vec![env, Bytes::from_slice(env, b"commitment")],
+        Bytes::from_slice(env, b"valid_zk_proof_data"),
+        Bytes::from_slice(env, b"upgrade_nullifier"),
+        soroban_sdk::vec![env, Symbol::new(env, "age_commitment")],
+        None,
+        Map::new(env),
+    )
+    .unwrap();
+
+    // Reputation
+    let reputation_user = new_address(env);
+    ReputationScore::initialize_reputation(env.clone(), reputation_user.clone()).unwrap();
+    ReputationScore::update_transaction_reputation(
+        env.clone(),
+        reputation_user.clone(),
+        true,
+        1000,
+    )
+    .unwrap();
+    let reputation_score =
+        ReputationScore::get_reputation_score(env.clone(), reputation_user.clone());
+
+    PreUpgradeState {
+        did,
+        credential_id,
+        status_list_source,
+        proof_id,
+        reputation_user,
+        reputation_score,
+    }
+}
+
+fn assert_state_readable(env: &Env, state: &PreUpgradeState) {
+    let resolved = DIDRegistry::resolve_did(env.clone(), state.did.clone()).unwrap();
+    assert!(!resolved.deactivated);
+
+    let verification =
+        CredentialIssuer::verify_credential(env.clone(), state.credential_id.clone()).unwrap();
+    assert!(verification);
+
+    let list = ComplianceFilter::get_sanctions_list(env.clone(), state.status_list_source.clone())
+        .expect("status list must survive upgrade");
+    assert!(list.active);
+
+    let proof = ZKAttestation::get_proof(env.clone(), state.proof_id.clone())
+        .expect("proof record must survive upgrade");
+    assert_eq!(proof.id, state.proof_id);
+
+    let score =
+        ReputationScore::get_reputation_score(env.clone(), state.reputation_user.clone());
+    assert_eq!(score, state.reputation_score);
+}
+
+#[test]
+fn test_upgrade_preserves_stored_identity_data() {
+    let env = setup_env();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ContractUpgrade, ());
+    let state = seed_pre_upgrade_state(&env);
+
+    // Record the current layout version before upgrading.
+    let layout_before = ContractUpgrade::current_layout(&env);
+    assert_eq!(layout_before, StorageLayout::CURRENT);
+
+    // Simulate a code upgrade by swapping the WASM hash.
+    let new_wasm_hash = BytesN::from_array(&env, &[42u8; 32]);
+    env.deployer()
+        .update_current_contract_wasm(new_wasm_hash.clone());
+
+    // The upgrade path must accept the compatible layout.
+    let record = ContractUpgrade::record_upgrade(
+        env.clone(),
+        new_wasm_hash,
+        StorageLayout::CURRENT,
+        None,
+    )
+    .expect("compatible layout upgrade must succeed");
+    assert_eq!(record.layout, StorageLayout::CURRENT);
+
+    // Every pre-upgrade record must still be readable with identical semantics.
+    assert_state_readable(&env, &state);
+    let _ = contract_id;
+}
+
+#[test]
+fn test_incompatible_layout_upgrade_requires_migration() {
+    let env = setup_env();
+    env.mock_all_auths();
+
+    let _ = env.register(ContractUpgrade, ());
+    let _ = seed_pre_upgrade_state(&env);
+
+    let new_wasm_hash = BytesN::from_array(&env, &[43u8; 32]);
+    env.deployer()
+        .update_current_contract_wasm(new_wasm_hash.clone());
+
+    // An incompatible layout without a migration must be refused with a typed error.
+    let result = ContractUpgrade::record_upgrade(
+        env.clone(),
+        new_wasm_hash.clone(),
+        StorageLayout::INCOMPATIBLE,
+        None,
+    );
+    assert_eq!(result.unwrap_err(), UpgradeError::IncompatibleLayout);
+
+    // Supplying a migration function allows the upgrade to proceed.
+    let migrated = ContractUpgrade::record_upgrade(
+        env.clone(),
+        new_wasm_hash,
+        StorageLayout::INCOMPATIBLE,
+        Some(Symbol::new(&env, "migrate_v1")),
+    );
+    assert!(migrated.is_ok());
+}
+
+#[test]
+fn test_renamed_storage_key_is_detected() {
+    let env = setup_env();
+    env.mock_all_auths();
+
+    let _ = env.register(ContractUpgrade, ());
+    let state = seed_pre_upgrade_state(&env);
+
+    // Simulate a code change that renames a storage key: the layout check must
+    // detect the rename instead of silently orphaning the stored data.
+    let renamed = ContractUpgrade::verify_layout(
+        &env,
+        StorageLayout::CURRENT,
+        &[Symbol::new(&env, "did_registry_v2")],
+    );
+    assert_eq!(renamed.unwrap_err(), UpgradeError::StorageKeyRenamed);
+
+    // The original data is still intact and readable.
+    assert_state_readable(&env, &state);
 }

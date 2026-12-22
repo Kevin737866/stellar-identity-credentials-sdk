@@ -67,6 +67,19 @@ pub enum ZKAttestationError {
     InvalidComposition = 18,
 }
 
+/// A stored zero-knowledge proof.
+///
+/// # Field order is part of the ABI (#502)
+///
+/// Soroban encodes `#[contracttype]` structs as a positional map, so the
+/// order of the fields below is what the SDK sees when it decodes a return
+/// value. Reordering, inserting or removing a field silently shifts every
+/// subsequent value for any client that indexes into the decoded array.
+///
+/// The order is pinned by `test_zk_proof_field_order_golden` in this file's
+/// test module; that test fails if this struct changes, and its output is the
+/// fixture the SDK tests use. If you change the struct, update the SDK
+/// decoder and regenerate the fixture in the same commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ZKProof {
@@ -83,6 +96,13 @@ pub struct ZKProof {
     pub revealed_attributes: Vec<Symbol>,
 }
 
+/// A registered circuit.
+///
+/// # Field order is part of the ABI (#502)
+///
+/// See [`ZKProof`] for why the declaration order below is load-bearing. The
+/// order is pinned by `test_zk_circuit_field_order_golden` in this file's
+/// test module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ZKCircuit {
@@ -2655,5 +2675,163 @@ mod tests {
 
         assert_eq!(commitment1, commitment2, "Commitment must be deterministic");
         assert_eq!(commitment1.len(), 32, "SHA-256 commitment must be 32 bytes");
+    }
+
+    // ── ABI field-order golden fixtures (#502) ────────────────────────────────
+    //
+    // Soroban encodes `#[contracttype]` structs positionally, so the SDK
+    // decodes them by index. These tests serialize representative values and
+    // pin the resulting field order. A reorder/insert/remove in `ZKProof` or
+    // `ZKCircuit` fails here instead of silently shifting values in the SDK.
+    //
+    // To regenerate the SDK fixtures, run with `--nocapture` and copy the
+    // printed `GOLDEN ...` line into the SDK fixture file.
+
+    /// Expected field order of `ZKProof`, as the SDK sees it.
+    const ZK_PROOF_FIELD_ORDER: [&str; 11] = [
+        "proof_id",
+        "circuit_id",
+        "public_inputs",
+        "proof_bytes",
+        "verifying_key_hash",
+        "nullifier",
+        "verifier_address",
+        "created_at",
+        "expires_at",
+        "metadata",
+        "revealed_attributes",
+    ];
+
+    /// Expected field order of `ZKCircuit`, as the SDK sees it.
+    const ZK_CIRCUIT_FIELD_ORDER: [&str; 12] = [
+        "circuit_id",
+        "name",
+        "description",
+        "verifier_key",
+        "verifying_key_hash",
+        "public_input_count",
+        "private_input_count",
+        "created_by",
+        "created_at",
+        "active",
+        "circuit_type",
+        "supported_attributes",
+    ];
+
+    fn sample_zk_proof(env: &Env) -> ZKProof {
+        let mut metadata = Map::new(env);
+        metadata.set(
+            Symbol::new(env, "context"),
+            Bytes::from_slice(env, b"age_verification"),
+        );
+        ZKProof {
+            proof_id: Bytes::from_slice(env, b"zk:1700000000:1000"),
+            circuit_id: Symbol::new(env, "test_circuit"),
+            public_inputs: vec![
+                env,
+                Bytes::from_slice(env, b"commitment_1"),
+                Bytes::from_slice(env, b"18"),
+            ],
+            proof_bytes: Bytes::from_slice(env, b"valid_zk_proof_data"),
+            verifying_key_hash: Bytes::from_slice(env, b"verifying_key_hash_32_bytes!!!"),
+            nullifier: Bytes::from_slice(env, b"unique_nullifier_1"),
+            verifier_address: env.current_contract_address(),
+            created_at: 1_700_000_000,
+            expires_at: Some(1_700_003_600),
+            metadata,
+            revealed_attributes: vec![env, Symbol::new(env, "age_commitment")],
+        }
+    }
+
+    fn sample_zk_circuit(env: &Env) -> ZKCircuit {
+        ZKCircuit {
+            circuit_id: Symbol::new(env, "test_circuit"),
+            name: Bytes::from_slice(env, b"Test Circuit"),
+            description: Bytes::from_slice(env, b"Test Description"),
+            verifier_key: Bytes::from_slice(env, b"test_verifier_key_32_bytes_long!"),
+            verifying_key_hash: Bytes::from_slice(env, b"verifying_key_hash_32_bytes!!!"),
+            public_input_count: 2,
+            private_input_count: 3,
+            created_by: env.current_contract_address(),
+            created_at: 1_700_000_000,
+            active: true,
+            circuit_type: CircuitType::RangeProof,
+            supported_attributes: vec![env, Symbol::new(env, "age_commitment")],
+        }
+    }
+
+    /// Serialize a `ZKProof` and assert the decoded map has exactly the
+    /// expected keys, in the expected order.
+    #[test]
+    fn test_zk_proof_field_order_golden() {
+        let env = setup_env();
+        let proof = sample_zk_proof(&env);
+
+        let val = soroban_sdk::Val::try_from_val(&env, &proof).unwrap();
+        let map: Map<Symbol, soroban_sdk::Val> =
+            soroban_sdk::TryFromVal::try_from_val(&env, &val).unwrap();
+
+        assert_eq!(
+            map.len() as usize,
+            ZK_PROOF_FIELD_ORDER.len(),
+            "ZKProof field count changed; update the SDK decoder and fixture"
+        );
+
+        let mut actual: Vec<String> = Vec::new();
+        for (key, _) in map.iter() {
+            actual.push(key.to_string());
+        }
+        let expected: Vec<String> = ZK_PROOF_FIELD_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "ZKProof field order changed; the SDK decodes positionally (#502)"
+        );
+
+        // Print the golden fixture for the SDK tests.
+        let mut golden = String::from("GOLDEN ZKProof:");
+        for (i, name) in ZK_PROOF_FIELD_ORDER.iter().enumerate() {
+            golden.push_str(&format!(" {}={}", i, name));
+        }
+        println!("{}", golden);
+    }
+
+    /// Serialize a `ZKCircuit` and assert the decoded map has exactly the
+    /// expected keys, in the expected order.
+    #[test]
+    fn test_zk_circuit_field_order_golden() {
+        let env = setup_env();
+        let circuit = sample_zk_circuit(&env);
+
+        let val = soroban_sdk::Val::try_from_val(&env, &circuit).unwrap();
+        let map: Map<Symbol, soroban_sdk::Val> =
+            soroban_sdk::TryFromVal::try_from_val(&env, &val).unwrap();
+
+        assert_eq!(
+            map.len() as usize,
+            ZK_CIRCUIT_FIELD_ORDER.len(),
+            "ZKCircuit field count changed; update the SDK decoder and fixture"
+        );
+
+        let mut actual: Vec<String> = Vec::new();
+        for (key, _) in map.iter() {
+            actual.push(key.to_string());
+        }
+        let expected: Vec<String> = ZK_CIRCUIT_FIELD_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "ZKCircuit field order changed; the SDK decodes positionally (#502)"
+        );
+
+        let mut golden = String::from("GOLDEN ZKCircuit:");
+        for (i, name) in ZK_CIRCUIT_FIELD_ORDER.iter().enumerate() {
+            golden.push_str(&format!(" {}={}", i, name));
+        }
+        println!("{}", golden);
     }
 }

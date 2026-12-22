@@ -29,7 +29,186 @@ import {
   ProofOptions,
   NationalityProofInputs,
 } from './types';
-import { StellarIdentityError, mapContractError } from './errors';
+import { StellarIdentityError, mapContractError, ContractDecodeError } from './errors';
+
+/**
+ * Expected field order of the Rust `ZKProof` struct (src/zk_attestation.rs).
+ * Kept in one place so a contract field reordering fails loudly instead of
+ * silently shifting decoded values.
+ */
+export const ZK_PROOF_FIELDS = [
+  'proofId',
+  'circuitId',
+  'publicInputs',
+  'proofBytes',
+  'verifyingKeyHash',
+  'nullifier',
+  'verifierAddress',
+  'createdAt',
+  'expiresAt',
+  'metadata',
+  'revealedAttributes',
+] as const;
+
+/**
+ * Expected field order of the Rust `ZKCircuit` struct (src/zk_attestation.rs).
+ */
+export const ZK_CIRCUIT_FIELDS = [
+  'circuitId',
+  'name',
+  'description',
+  'verifierKey',
+  'verifyingKeyHash',
+  'publicInputCount',
+  'privateInputCount',
+  'createdBy',
+  'createdAt',
+  'active',
+  'circuitType',
+  'supportedAttributes',
+] as const;
+
+/**
+ * Expected field order of the Rust `SelectiveDisclosureProof` struct.
+ */
+export const SELECTIVE_DISCLOSURE_FIELDS = [
+  'proofId',
+  'credentialId',
+  'circuitId',
+  'publicInputs',
+  'proofBytes',
+  'nullifier',
+  'verifierAddress',
+  'createdAt',
+  'expiresAt',
+  'revealedAttributes',
+  'hiddenAttributes',
+  'predicates',
+  'metadata',
+] as const;
+
+/**
+ * Expected field order of the Rust `CombinedDisclosureProof` struct.
+ */
+export const COMBINED_DISCLOSURE_FIELDS = [
+  'proofId',
+  'childProofIds',
+  'combinedPredicates',
+  'createdAt',
+  'expiresAt',
+  'metadata',
+] as const;
+
+/**
+ * Expected field order of the Rust `PredicateInfo` struct.
+ */
+export const PREDICATE_INFO_FIELDS = [
+  'attributeName',
+  'predicateType',
+  'threshold',
+  'rangeMin',
+  'rangeMax',
+  'allowedValues',
+] as const;
+
+/** Stellar account/contract address format (G... or C...). */
+const STELLAR_ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
+
+function decodeBytesOrString(v: unknown): string {
+  return v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? '');
+}
+
+function assertTupleLength(
+  raw: unknown,
+  expectedLength: number,
+  entryPoint: string,
+  structName: string
+): unknown[] {
+  if (!Array.isArray(raw)) {
+    throw new ContractDecodeError(
+      `${entryPoint}: expected ${structName} tuple, got ${typeof raw}`,
+      entryPoint
+    );
+  }
+  if (raw.length !== expectedLength) {
+    throw new ContractDecodeError(
+      `${entryPoint}: ${structName} tuple length mismatch (expected ${expectedLength}, got ${raw.length})`,
+      entryPoint
+    );
+  }
+  return raw;
+}
+
+function assertStringField(value: unknown, field: string, entryPoint: string): string {
+  if (typeof value !== 'string') {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be a string, got ${typeof value}`,
+      entryPoint
+    );
+  }
+  return value;
+}
+
+function assertAddressField(value: unknown, field: string, entryPoint: string): string {
+  const str = assertStringField(value, field, entryPoint);
+  if (!STELLAR_ADDRESS_RE.test(str)) {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' is not a valid Stellar address`,
+      entryPoint
+    );
+  }
+  return str;
+}
+
+function assertNumberField(value: unknown, field: string, entryPoint: string): number {
+  const num = typeof value === 'bigint' ? Number(value) : Number(value);
+  if (!Number.isFinite(num)) {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be a finite number`,
+      entryPoint
+    );
+  }
+  return num;
+}
+
+function assertOptionalExpiry(value: unknown, field: string, entryPoint: string): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be a number or bigint`,
+      entryPoint
+    );
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be a non-negative finite number`,
+      entryPoint
+    );
+  }
+  return num;
+}
+
+function assertStringArrayField(value: unknown, field: string, entryPoint: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be an array`,
+      entryPoint
+    );
+  }
+  return value.map(v => decodeBytesOrString(v));
+}
+
+function assertBooleanField(value: unknown, field: string, entryPoint: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new ContractDecodeError(
+      `${entryPoint}: field '${field}' must be a boolean, got ${typeof value}`,
+      entryPoint
+    );
+  }
+  return value;
+}
+=======
 
 /**
  * Client for generating and verifying zero-knowledge proofs on Stellar.
@@ -644,7 +823,13 @@ export class ZKProofsClient {
         nativeToScVal(new TextEncoder().encode(proofId), { type: 'bytes' }),
       ]);
       const res = scValToNative(retval);
-      return Array.isArray(res) ? res.map(String) : [];
+      if (!Array.isArray(res)) {
+        throw new ContractDecodeError(
+          `get_disclosed_attributes: expected array, got ${typeof res}`,
+          'get_disclosed_attributes'
+        );
+      }
+      return res.map(v => decodeBytesOrString(v));
     } catch (error) {
       throw this.handleError(error);
     }
@@ -882,41 +1067,45 @@ export class ZKProofsClient {
   }
 
   private parseSelectiveDisclosure(raw: unknown): SelectiveDisclosureProof {
-    const r = Array.isArray(raw) ? raw : [];
-    const toStr = (v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? ''));
-    return {
-      proofId: toStr(r[0]),
-      credentialId: toStr(r[1]),
-      circuitId: toStr(r[2]),
-      publicInputs: Array.isArray(r[3]) ? (r[3] as unknown[]).map(toStr) : [],
-      proofBytes: toStr(r[4]),
-      nullifier: toStr(r[5]),
-      verifierAddress: toStr(r[6]),
-      createdAt: Number(r[7] ?? 0),
-      expiresAt: r[8] != null ? Number(r[8]) : undefined,
-      revealedAttributes: Array.isArray(r[9]) ? (r[9] as unknown[]).map(toStr) : [],
-      hiddenAttributes: Array.isArray(r[10]) ? (r[10] as unknown[]).map(toStr) : [],
-      predicates: Array.isArray(r[11]) ? (r[11] as unknown[]).map(this.parsePredicateInfo) : [],
+    const entryPoint = 'get_selective_disclosure';
+    const r = assertTupleLength(raw, SELECTIVE_DISCLOSURE_FIELDS.length, entryPoint, 'SelectiveDisclosureProof');
+    const proof: SelectiveDisclosureProof = {
+      proofId: assertStringField(decodeBytesOrString(r[0]), 'proofId', entryPoint),
+      credentialId: assertStringField(decodeBytesOrString(r[1]), 'credentialId', entryPoint),
+      circuitId: assertStringField(decodeBytesOrString(r[2]), 'circuitId', entryPoint),
+      publicInputs: assertStringArrayField(r[3], 'publicInputs', entryPoint),
+      proofBytes: assertStringField(decodeBytesOrString(r[4]), 'proofBytes', entryPoint),
+      nullifier: assertStringField(decodeBytesOrString(r[5]), 'nullifier', entryPoint),
+      verifierAddress: assertAddressField(decodeBytesOrString(r[6]), 'verifierAddress', entryPoint),
+      createdAt: assertNumberField(r[7], 'createdAt', entryPoint),
+      expiresAt: assertOptionalExpiry(r[8], 'expiresAt', entryPoint),
+      revealedAttributes: assertStringArrayField(r[9], 'revealedAttributes', entryPoint),
+      hiddenAttributes: assertStringArrayField(r[10], 'hiddenAttributes', entryPoint),
+      predicates: Array.isArray(r[11])
+        ? (r[11] as unknown[]).map(p => this.parsePredicateInfo(p, entryPoint))
+        : (() => { throw new ContractDecodeError(`${entryPoint}: field 'predicates' must be an array`, entryPoint); })(),
       metadata: this.parseMetadata(r[12]),
     };
+    return proof;
   }
 
   private parseCombinedDisclosure(raw: unknown): CombinedDisclosureProof {
-    const r = Array.isArray(raw) ? raw : [];
-    const toStr = (v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? ''));
+    const entryPoint = 'get_combined_disclosure';
+    const r = assertTupleLength(raw, COMBINED_DISCLOSURE_FIELDS.length, entryPoint, 'CombinedDisclosureProof');
     return {
-      proofId: toStr(r[0]),
-      childProofIds: Array.isArray(r[1]) ? (r[1] as unknown[]).map(toStr) : [],
-      combinedPredicates: Array.isArray(r[2]) ? (r[2] as unknown[]).map(this.parsePredicateInfo) : [],
-      createdAt: Number(r[3] ?? 0),
-      expiresAt: r[4] != null ? Number(r[4]) : undefined,
+      proofId: assertStringField(decodeBytesOrString(r[0]), 'proofId', entryPoint),
+      childProofIds: assertStringArrayField(r[1], 'childProofIds', entryPoint),
+      combinedPredicates: Array.isArray(r[2])
+        ? (r[2] as unknown[]).map(p => this.parsePredicateInfo(p, entryPoint))
+        : (() => { throw new ContractDecodeError(`${entryPoint}: field 'combinedPredicates' must be an array`, entryPoint); })(),
+      createdAt: assertNumberField(r[3], 'createdAt', entryPoint),
+      expiresAt: assertOptionalExpiry(r[4], 'expiresAt', entryPoint),
       metadata: this.parseMetadata(r[5]),
     };
   }
 
-  private parsePredicateInfo(raw: unknown): PredicateInfo {
-    const r = Array.isArray(raw) ? raw : [];
-    const toStr = (v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? ''));
+  private parsePredicateInfo(raw: unknown, entryPoint = 'parse_predicate_info'): PredicateInfo {
+    const r = assertTupleLength(raw, PREDICATE_INFO_FIELDS.length, entryPoint, 'PredicateInfo');
     const predTypeMap: Record<string, PredicateType> = {
       '0': PredicateType.GreaterThan,
       '1': PredicateType.LessThan,
@@ -928,12 +1117,12 @@ export class ZKProofsClient {
       '7': PredicateType.NotInSet,
     };
     return {
-      attributeName: toStr(r[0]),
+      attributeName: assertStringField(decodeBytesOrString(r[0]), 'attributeName', entryPoint),
       predicateType: predTypeMap[String(r[1])] || PredicateType.GreaterThan,
-      threshold: r[2] != null ? toStr(r[2]) : undefined,
-      rangeMin: r[3] != null ? toStr(r[3]) : undefined,
-      rangeMax: r[4] != null ? toStr(r[4]) : undefined,
-      allowedValues: Array.isArray(r[5]) ? (r[5] as unknown[]).map(toStr) : undefined,
+      threshold: r[2] != null ? decodeBytesOrString(r[2]) : undefined,
+      rangeMin: r[3] != null ? decodeBytesOrString(r[3]) : undefined,
+      rangeMax: r[4] != null ? decodeBytesOrString(r[4]) : undefined,
+      allowedValues: r[5] != null ? assertStringArrayField(r[5], 'allowedValues', entryPoint) : undefined,
     };
   }
 
@@ -1062,7 +1251,14 @@ export class ZKProofsClient {
       const retval = await this.simulateRead('get_circuit_proofs', [
         nativeToScVal(new TextEncoder().encode(circuitId), { type: 'bytes' }),
       ]);
-      return (scValToNative(retval) as Uint8Array[]).map(b => new TextDecoder().decode(b));
+      const res = scValToNative(retval);
+      if (!Array.isArray(res)) {
+        throw new ContractDecodeError(
+          `get_circuit_proofs: expected array, got ${typeof res}`,
+          'get_circuit_proofs'
+        );
+      }
+      return res.map(v => decodeBytesOrString(v));
     } catch (error) {
       throw this.handleError(error);
     }
@@ -1129,7 +1325,14 @@ export class ZKProofsClient {
   async getActiveCircuits(): Promise<string[]> {
     try {
       const retval = await this.simulateRead('get_active_circuits', []);
-      return (scValToNative(retval) as Uint8Array[]).map(b => new TextDecoder().decode(b));
+      const res = scValToNative(retval);
+      if (!Array.isArray(res)) {
+        throw new ContractDecodeError(
+          `get_active_circuits: expected array, got ${typeof res}`,
+          'get_active_circuits'
+        );
+      }
+      return res.map(v => decodeBytesOrString(v));
     } catch (error) {
       throw this.handleError(error);
     }
@@ -1390,39 +1593,39 @@ export class ZKProofsClient {
   }
 
   private parseZKProof(raw: unknown): ZKProof {
-    const r = Array.isArray(raw) ? raw : [];
-    const toStr = (v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? ''));
+    const entryPoint = 'get_proof';
+    const r = assertTupleLength(raw, ZK_PROOF_FIELDS.length, entryPoint, 'ZKProof');
     return {
-      proofId: toStr(r[0]),
-      circuitId: toStr(r[1]),
-      publicInputs: Array.isArray(r[2]) ? (r[2] as unknown[]).map(toStr) : [],
-      proofBytes: toStr(r[3]),
-      verifyingKeyHash: toStr(r[4]),
-      nullifier: toStr(r[5]),
-      verifierAddress: toStr(r[6]),
-      createdAt: Number(r[7] ?? 0),
-      expiresAt: r[8] != null ? Number(r[8]) : undefined,
+      proofId: assertStringField(decodeBytesOrString(r[0]), 'proofId', entryPoint),
+      circuitId: assertStringField(decodeBytesOrString(r[1]), 'circuitId', entryPoint),
+      publicInputs: assertStringArrayField(r[2], 'publicInputs', entryPoint),
+      proofBytes: assertStringField(decodeBytesOrString(r[3]), 'proofBytes', entryPoint),
+      verifyingKeyHash: assertStringField(decodeBytesOrString(r[4]), 'verifyingKeyHash', entryPoint),
+      nullifier: assertStringField(decodeBytesOrString(r[5]), 'nullifier', entryPoint),
+      verifierAddress: assertAddressField(decodeBytesOrString(r[6]), 'verifierAddress', entryPoint),
+      createdAt: assertNumberField(r[7], 'createdAt', entryPoint),
+      expiresAt: assertOptionalExpiry(r[8], 'expiresAt', entryPoint),
       metadata: this.parseMetadata(r[9]),
-      revealedAttributes: Array.isArray(r[10]) ? (r[10] as unknown[]).map(toStr) : [],
+      revealedAttributes: assertStringArrayField(r[10], 'revealedAttributes', entryPoint),
     };
   }
 
   private parseZKCircuit(raw: unknown): ZKCircuit {
-    const r = Array.isArray(raw) ? raw : [];
-    const toStr = (v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? ''));
+    const entryPoint = 'get_circuit';
+    const r = assertTupleLength(raw, ZK_CIRCUIT_FIELDS.length, entryPoint, 'ZKCircuit');
     return {
-      circuitId: toStr(r[0]),
-      name: toStr(r[1]),
-      description: toStr(r[2]),
-      verifierKey: toStr(r[3]),
-      verifyingKeyHash: toStr(r[4]),
-      publicInputCount: Number(r[5] ?? 0),
-      privateInputCount: Number(r[6] ?? 0),
-      createdBy: toStr(r[7]),
-      createdAt: Number(r[8] ?? 0),
-      active: Boolean(r[9]),
-      circuitType: (r[10] as any) || CircuitType.RangeProof,
-      supportedAttributes: Array.isArray(r[11]) ? (r[11] as unknown[]).map(toStr) : [],
+      circuitId: assertStringField(decodeBytesOrString(r[0]), 'circuitId', entryPoint),
+      name: assertStringField(decodeBytesOrString(r[1]), 'name', entryPoint),
+      description: assertStringField(decodeBytesOrString(r[2]), 'description', entryPoint),
+      verifierKey: assertStringField(decodeBytesOrString(r[3]), 'verifierKey', entryPoint),
+      verifyingKeyHash: assertStringField(decodeBytesOrString(r[4]), 'verifyingKeyHash', entryPoint),
+      publicInputCount: assertNumberField(r[5], 'publicInputCount', entryPoint),
+      privateInputCount: assertNumberField(r[6], 'privateInputCount', entryPoint),
+      createdBy: assertAddressField(decodeBytesOrString(r[7]), 'createdBy', entryPoint),
+      createdAt: assertNumberField(r[8], 'createdAt', entryPoint),
+      active: assertBooleanField(r[9], 'active', entryPoint),
+      circuitType: (r[10] as CircuitType) || CircuitType.RangeProof,
+      supportedAttributes: assertStringArrayField(r[11], 'supportedAttributes', entryPoint),
     };
   }
 
@@ -1430,7 +1633,7 @@ export class ZKProofsClient {
     const result: Record<string, string> = {};
     if (metadata && typeof metadata === 'object') {
       for (const [key, value] of Object.entries(metadata as Record<string, unknown>)) {
-        result[key] = value instanceof Uint8Array ? new TextDecoder().decode(value) : String(value);
+        result[key] = decodeBytesOrString(value);
       }
     }
     return result;
