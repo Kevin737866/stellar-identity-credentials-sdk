@@ -25,25 +25,7 @@ Thank you for your interest in contributing to the Stellar Identity and Verifiab
 ## Local Development Setup
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/Kevin737866/stellar-identity-credentials-sdk.git
-cd stellar-identity-credentials-sdk
 
-# 2. Install Rust dependencies
-cargo build
-
-# 3. Install Node.js dependencies
-npm install
-cd ui && npm install && cd ..
-
-# 4. Build contracts
-cargo build --target wasm32-unknown-unknown --release
-
-# 5. Build SDK
-npm run build
-
-# 6. Build UI components
-cd ui && npm run build && cd ..
 ```
 
 ## Available Scripts
@@ -111,9 +93,7 @@ cd ui && npm run build && cd ..
 
 ### Commit Message Format
 ```
-feat|fix|docs|test|refactor|chore: <description>
 
-- Detailed bullet points for complex changes
 ```
 
 ### Pull Request Checklist
@@ -122,6 +102,7 @@ feat|fix|docs|test|refactor|chore: <description>
 - [ ] New tests added for new functionality
 - [ ] Documentation updated (if applicable)
 - [ ] No linting or formatting errors
+- [ ] Issues closed by this PR link the test that demonstrates the behaviour (see [`docs/issue-closure-policy.md`](docs/issue-closure-policy.md))
 
 ## Testing Guidelines
 
@@ -186,6 +167,26 @@ Waivers do **not** mean the CI check is skipped. Instead:
 - The lint error is suppressed via inline comment (e.g., `#[allow(clippy::cognitive_complexity)]` in Rust or `// eslint-disable-next-line complexity` in TypeScript)
 - The inline suppression must reference the waiver issue number
 - This keeps CI green while documenting the intentional exception
+
+## Code Ownership and Review Requirements
+
+This repository uses a [`CODEOWNERS`](CODEOWNERS) file to direct review capacity at
+security-critical paths. The following policy is enforced:
+
+- **CODEOWNERS exists and covers** contracts implementing verification, key
+  management and governance; SDK cryptography, error handling and configuration;
+  CI/CD workflows; and the ADRs that state security properties.
+- **Branch protection requires owner review** for changes touching CODEOWNERS
+  paths. A sensitive change cannot merge on red CI or without the approval of an
+  owner for that path.
+- **The ownership list is documented here** and implies that the listed owners
+  are responsible for reviewing, approving and (when necessary) waiving changes
+  to their paths. See the Waiver Process above for the exception mechanism.
+- **A test pull request touching a protected path** is used to confirm the owner
+  review requirement triggers before the policy is considered effective.
+
+Please check [`CODEOWNERS`](CODEOWNERS) before opening a pull request so you know
+which reviewers your changes will route to.
 
 ## Code of Conduct
 
@@ -320,6 +321,7 @@ feat|fix|docs|test|refactor|chore: <description>
 - [ ] New tests added for new functionality
 - [ ] Documentation updated (if applicable)
 - [ ] No linting or formatting errors
+- [ ] Issues closed by this PR link the test that demonstrates the behaviour (see [`docs/issue-closure-policy.md`](docs/issue-closure-policy.md))
 
 ## Testing Guidelines
 
@@ -384,6 +386,26 @@ Waivers do **not** mean the CI check is skipped. Instead:
 - The lint error is suppressed via inline comment (e.g., `#[allow(clippy::cognitive_complexity)]` in Rust or `// eslint-disable-next-line complexity` in TypeScript)
 - The inline suppression must reference the waiver issue number
 - This keeps CI green while documenting the intentional exception
+
+## Code Ownership and Review Requirements
+
+This repository uses a [`CODEOWNERS`](CODEOWNERS) file to direct review capacity at
+security-critical paths. The following policy is enforced:
+
+- **CODEOWNERS exists and covers** contracts implementing verification, key
+  management and governance; SDK cryptography, error handling and configuration;
+  CI/CD workflows; and the ADRs that state security properties.
+- **Branch protection requires owner review** for changes touching CODEOWNERS
+  paths. A sensitive change cannot merge on red CI or without the approval of an
+  owner for that path.
+- **The ownership list is documented here** and implies that the listed owners
+  are responsible for reviewing, approving and (when necessary) waiving changes
+  to their paths. See the Waiver Process above for the exception mechanism.
+- **A test pull request touching a protected path** is used to confirm the owner
+  review requirement triggers before the policy is considered effective.
+
+Please check [`CODEOWNERS`](CODEOWNERS) before opening a pull request so you know
+which reviewers your changes will route to.
 
 ## Code of Conduct
 

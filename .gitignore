@@ -27,6 +27,11 @@ target/
 *.swp
 *.swo
 
+# One-off repair scripts (Issue #518) — these are ad-hoc migration artefacts
+# and must never be committed; real migrations belong in scripts/ with tests.
+fix_errors*.py
+fix_errors*.sh
+
 # Test coverage & reports
 coverage/
 **/coverage/
@@ -76,3 +81,43 @@ dist/cli/
 
 # Storybook
 ui/storybook-static/
+# Test snapshots
+**/__snapshots__/
+*.snap
+
+# Build artifacts
+dist/
+build/
+*.js.map
+
+# Logs
+*.log
+ci.log
+gh_run.log
+cargo_check.log
+
+# Runtime files
+*.wasm
+target/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python scripts (temp fix scripts)
+fix_errors.py
+fix_errors_2.py
+
+# Sandbox outputs
+sandbox/*.json

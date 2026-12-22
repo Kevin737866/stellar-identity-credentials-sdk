@@ -3,6 +3,7 @@ use soroban_sdk::{
 };
 
 use crate::admin;
+use crate::audit_trail::{emit_audit_event, AuditEventType};
 use crate::batch_optimizer::{IndexAppender, IndexKey};
 use crate::contract_upgrade;
 use crate::event_index::{self, EventFilter, EventRecord, EventStreamPage, IndexedEventType};
@@ -675,6 +676,14 @@ impl CredentialIssuer {
             reason.unwrap_or(Bytes::from_slice(&env, b"unspecified")),
         );
 
+        emit_audit_event(
+            &env,
+            issuer,
+            AuditEventType::CredentialRevoked,
+            Some(credential_id),
+            reason.unwrap_or(Bytes::from_slice(&env, b"unspecified")),
+        );
+
         Ok(())
     }
 
@@ -872,7 +881,7 @@ impl CredentialIssuer {
                 Bytes::from_slice(&env, b"batch"),
             );
         }
-        events.flush(&env);
+        events.flush(&env).expect("batch is within the MAX_BATCH_SIZE limit");
 
         env.events().publish(
             (Symbol::new(&env, "BatchCredentialIssued"),),
@@ -932,6 +941,14 @@ impl CredentialIssuer {
             Bytes::from_slice(&env, b"issuer_authorized"),
         );
 
+        emit_audit_event(
+            &env,
+            admin,
+            AuditEventType::RoleGranted,
+            None,
+            Bytes::from_slice(&env, b"authorized to issue credentials"),
+        );
+
         Ok(())
     }
 
@@ -981,6 +998,14 @@ impl CredentialIssuer {
             Some(issuer),
             None,
             Bytes::from_slice(&env, b"issuer_deauthorized"),
+        );
+
+        emit_audit_event(
+            &env,
+            admin,
+            AuditEventType::RoleRevoked,
+            None,
+            Bytes::from_slice(&env, b"deauthorized from issuing credentials"),
         );
 
         Ok(())
@@ -1098,7 +1123,7 @@ impl CredentialIssuer {
                     expired_reason.clone(),
                 );
             }
-            events.flush(&env);
+            events.flush(&env).expect("batch is within the MAX_BATCH_SIZE limit");
         }
 
         Ok(revoked)
@@ -1673,7 +1698,7 @@ impl CredentialIssuer {
                 reason.clone().unwrap_or(Bytes::new(&env)),
             );
         }
-        events.flush(&env);
+        events.flush(&env).expect("batch is within the MAX_BATCH_SIZE limit");
 
         env.events().publish(
             (Symbol::new(&env, "BatchRevocationExecuted"),),
@@ -1964,6 +1989,43 @@ impl CredentialIssuer {
         contract_upgrade::get_contract_version(&env)
     }
 
+    // ── Semantic version & cross-contract compatibility (#198) ───────────────
+    //
+    // `get_contract_version` above reports the monotonic *upgrade* counter,
+    // which only means "how many times has this WASM been swapped". The
+    // functions below report the semantic version of the compiled code, which
+    // is what a peer contract needs in order to decide whether an
+    // interaction is safe.
+
+    /// The semantic version this contract was compiled at.
+    pub fn get_semantic_version(env: Env) -> crate::contract_version::SemanticVersion {
+        crate::contract_version::get_version(&env)
+    }
+
+    /// The semantic version as a dotted string, e.g. `1.0.0`.
+    pub fn get_semantic_version_string(env: Env) -> soroban_sdk::Bytes {
+        crate::contract_version::version_to_bytes(&env, &crate::contract_version::get_version(&env))
+    }
+
+    /// Evaluate whether `provider` is safe to call from this contract.
+    ///
+    /// Call this at the top of a cross-contract entry point to turn a silent
+    /// ABI mismatch into a clear, catchable error.
+    pub fn check_peer_compatibility(
+        env: Env,
+        provider: crate::contract_version::SemanticVersion,
+    ) -> crate::contract_version::CompatibilityReport {
+        crate::contract_version::check_remote_version(&env, &provider)
+    }
+
+    /// Fail unless `provider` is compatible with this contract.
+    pub fn require_peer_compatibility(
+        env: Env,
+        provider: crate::contract_version::SemanticVersion,
+    ) -> Result<(), crate::contract_version::VersionError> {
+        crate::contract_version::require_compatible(&env, &provider)
+    }
+
     /// Return the current deployed WASM hash.
     pub fn get_wasm_hash(env: Env) -> Option<BytesN<32>> {
         contract_upgrade::get_wasm_hash(&env)
@@ -2002,7 +2064,17 @@ impl CredentialIssuer {
         caller.require_auth();
         validation::require_non_zero_address(&env, &new_admin)?;
         admin::transfer_admin(&env, &caller, new_admin)
-            .map_err(|_| CredentialIssuerError::Unauthorized)
+            .map_err(|_| CredentialIssuerError::Unauthorized)?;
+
+        emit_audit_event(
+            &env,
+            caller,
+            AuditEventType::AdminTransferred,
+            None,
+            Bytes::from_slice(&env, b"contract admin transferred"),
+        );
+
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2021,7 +2093,17 @@ impl CredentialIssuer {
         config: RateLimitConfig,
     ) -> Result<(), CredentialIssuerError> {
         admin.require_auth();
-        rate_limiter::set_limit(&env, &admin, operation, config).map_err(Into::into)
+        rate_limiter::set_limit(&env, &admin, operation, config).map_err(Into::into)?;
+
+        emit_audit_event(
+            &env,
+            admin,
+            AuditEventType::ComplianceRuleChanged,
+            None,
+            Bytes::from_slice(&env, b"rate limit overridden"),
+        );
+
+        Ok(())
     }
 
     /// Read the effective rate limit for an operation (override or default).
@@ -2043,7 +2125,17 @@ impl CredentialIssuer {
         operation: Symbol,
     ) -> Result<(), CredentialIssuerError> {
         admin.require_auth();
-        rate_limiter::clear_limit(&env, &admin, operation).map_err(Into::into)
+        rate_limiter::clear_limit(&env, &admin, operation).map_err(Into::into)?;
+
+        emit_audit_event(
+            &env,
+            admin,
+            AuditEventType::ComplianceRuleChanged,
+            None,
+            Bytes::from_slice(&env, b"rate limit override cleared"),
+        );
+
+        Ok(())
     }
 
     /// Exempt a trusted issuer from throttling. Admin only.
@@ -2056,10 +2148,24 @@ impl CredentialIssuer {
         admin.require_auth();
         validation::require_non_zero_address(&env, &address)?;
         if exempt {
-            rate_limiter::exempt_address(&env, &admin, address).map_err(Into::into)
+            rate_limiter::exempt_address(&env, &admin, address).map_err(Into::into)?
         } else {
-            rate_limiter::unexempt_address(&env, &admin, address).map_err(Into::into)
-        }
+            rate_limiter::unexempt_address(&env, &admin, address).map_err(Into::into)?
+        };
+
+        emit_audit_event(
+            &env,
+            admin,
+            AuditEventType::ComplianceRuleChanged,
+            None,
+            if exempt {
+                Bytes::from_slice(&env, b"rate limit exemption granted")
+            } else {
+                Bytes::from_slice(&env, b"rate limit exemption revoked")
+            },
+        );
+
+        Ok(())
     }
 
     /// Whether an address is currently exempt from throttling.

@@ -5,6 +5,7 @@ declare var require: (id: string) => any;
 
 import { Keypair } from 'stellar-sdk';
 import { GDPREngine } from './gdpr';
+import { PersistentCacheManager, WebStorageBackend } from './cacheBackend';
 
 export const UTILS = {
   generateKeypair: () => Keypair.random(),
@@ -15,7 +16,38 @@ export { CredentialClient } from './credentialClient';
 export { ReputationClient } from './reputation';
 export { ZKProofsClient } from './zkProofs';
 export { SchemaRegistryClient } from './schemaClient';
+export {
+  checkContractCompatibility,
+  SUPPORTED_CONTRACT_VERSION,
+} from './compatibility';
+export type {
+  CompatibilityOutcome,
+  CompatibilityResult,
+  SemanticVersion,
+} from './compatibility';
+export { createPortableSchema, verifyPortableSchema } from './schemaPortability';
+export {
+  aggregateReputationCategories,
+  getReputationCategoryBreakdown,
+  recalculateDecayedScore,
+  getReputationTier,
+  ReputationTierChangeEmitter,
+  DEFAULT_REPUTATION_TIERS,
+} from './reputationScoring';
+export type { ReputationTierDefinition } from './reputationScoring';
 export { CacheManager, DataType } from './cacheManager';
+export {
+  MemoryBackend,
+  WebStorageBackend,
+  PersistentCacheManager,
+} from './cacheBackend';
+export type {
+  StorageBackend,
+  WebStorageLike,
+  PersistentCacheEntry,
+  PersistentCacheStats,
+  PersistentCacheConfig,
+} from './cacheBackend';
 export { compressPayload, decompressPayload, compressionRatio } from './compression';
 export { EventSubscriber } from './eventSubscriber';
 export type {
@@ -31,11 +63,15 @@ export { Logger, LogLevel } from './logger';
 export { GDPREngine } from './gdpr';
 export type { ConsentRecord, ProcessingRecord, GDPRComplianceOptions } from './gdpr';
 export { DataMinimizationEngine } from './dataMinimization';
-export type { 
-  MinimalDisclosurePolicy, 
-  BlindedAttribute, 
-  SaltedHashCommitment, 
-  AttributeExpiration 
+export type {
+  MinimalDisclosurePolicy,
+  BlindedAttribute,
+  SaltedHashCommitment,
+  AttributeExpiration,
+  // Issue #189: new Data Minimization types
+  ProofRequest,
+  AuditEntry,
+  ConsentReceipt,
 } from './dataMinimization';
 
 export { ComplianceClient } from './compliance';
@@ -187,6 +223,9 @@ export {
   isValidationError,
   isRateLimitError,
   isRetryableError,
+  // Serialization round-trip (#206)
+  fromJSON,
+  isSerializedError,
   // Convenience builders
   missingField,
   fieldTooLong,
@@ -194,11 +233,22 @@ export {
   invalidDID,
   // Recovery hints map
   RECOVERY_HINTS,
+  // Error classes added for contract / cache / retry failures (#206)
+  ContractError,
+  CacheError,
+  RetryError,
+  // Type guards for the classes above
+  isContractError,
+  isCacheError,
+  isRetryError,
 } from './errors';
-export type { ErrorClass } from './errors';
+export type { ErrorClass, SerializedStellarError } from './errors';
 
 export {
   withRetry,
+  getRetryMetrics,
+  resetRetryMetrics,
+  createRetryMetrics,
   calculateDelay,
   CircuitBreaker,
   withRetryAndCircuitBreaker,
@@ -261,6 +311,16 @@ export type {
   ReputationBreakdown,
   ReputationComparison,
   ReputationTierProof,
+  PortableSchema,
+  CredentialSchema,
+  SchemaImportConflictStrategy,
+  SchemaImportResult,
+  ReputationCategoryScores,
+  ReputationCategoryWeights,
+  ReputationCategoryBreakdown,
+  ReputationEvent,
+  DecayOptions,
+  DecayedReputationResult,
   TrustEdge,
   TrustAttestation,
   TrustGraph,
@@ -329,6 +389,8 @@ export class StellarIdentitySDK {
   public zkProofs: ZKProofsClient;
   public schemaRegistry: SchemaRegistryClient;
   public cache: CacheManager;
+  /** Persistent, tag-invalidation-aware cache layered over `cache`. */
+  public persistentCache: PersistentCacheManager;
   public events: EventSubscriber;
   public gdpr: GDPREngine;
   public batch: BatchClient;
@@ -345,6 +407,9 @@ export class StellarIdentitySDK {
     this.zkProofs = new ZKProofsClient(config);
     this.schemaRegistry = new SchemaRegistryClient(config);
     this.cache = new CacheManager();
+    this.persistentCache = new PersistentCacheManager({
+      backend: WebStorageBackend.fromGlobal() ?? undefined,
+    });
     this.events = new EventSubscriber(config);
     this.gdpr = new GDPREngine(this.did, this.credentials);
     this.batch = new BatchClient(config, {
@@ -378,12 +443,23 @@ export class StellarIdentitySDK {
     this.config = mergeConfig(base, overrides || {});
     validateConfig(this.config);
 
-    // Re-initialize all clients with new config
+    // Re-initialize all clients with new config.
+    //
+    // `schemaRegistry` and `gdpr` were previously omitted here, which left
+    // them holding the *previous* network's config after a switch — so a
+    // schema lookup after switching to mainnet silently queried testnet.
     this.did = new DIDClient(this.config);
     this.credentials = new CredentialClient(this.config);
     this.reputation = new ReputationClient(this.config);
     this.zkProofs = new ZKProofsClient(this.config);
+    this.schemaRegistry = new SchemaRegistryClient(this.config);
     this.events = new EventSubscriber(this.config);
+    this.gdpr = new GDPREngine(this.did, this.credentials);
+
+    // Cached documents and reputation scores are network-scoped, so a switch
+    // must not carry them over: a testnet credential status is meaningless on
+    // mainnet. See #207.
+    this.cache.clearAll();
     this.batch = new BatchClient(this.config, {
       didClient: this.did,
       credentialClient: this.credentials,
@@ -505,6 +581,85 @@ export class StellarIdentitySDK {
   }
 }
 
+// Multi-network support (#212)
+export {
+  STELLAR_NETWORKS,
+  NETWORK_PRESETS,
+  getNetworkPreset,
+  isCanonicalNetwork,
+  createCustomNetwork,
+  resolveNetwork,
+  validateNetworkConfig,
+  assertNetworkValid,
+  assertNetworkCompatible,
+  detectNetwork,
+  describeNetwork,
+} from './networks';
+export type {
+  StellarNetworkName,
+  StellarNetworkConfig,
+  NetworkDetectionResult,
+} from './networks';
+
 // W3C Bitstring Status List (#267)
 export { StatusListClient } from './statusListClient';
 export type { StatusListMetadata } from './statusListClient';
+
+// Cross-platform / React Native support (#204)
+export {
+  detectPlatform,
+  resetPlatformCache,
+  isReactNative,
+  isBrowser,
+  isNode,
+  getCapabilities,
+  bytesToHex,
+  hexToBytes,
+  bytesToBase64,
+  base64ToBytes,
+  stringToBytes,
+  bytesToString,
+  randomBytes,
+  sha256,
+  assertNetworkReachable,
+} from './platform';
+export type {
+  RuntimePlatform,
+  PlatformCapabilities,
+  RandomSource,
+  NetworkCheckOptions,
+} from './platform';
+
+export {
+  AsyncStorageBackend,
+  AsyncDIDCache,
+  BiometricKeyManager,
+  encodeSecretForStorage,
+} from './reactNative';
+export type {
+  AsyncStorageLike,
+  AsyncCacheEntry,
+  BiometricResult,
+  LocalAuthenticationLike,
+  KeyLoader,
+} from './reactNative';
+// Privacy Enhancements — Issues #188, #189, #190, #191
+export { DataPortabilityManager } from './dataPortability';
+export type {
+  W3CVerifiableCredential,
+  CredentialExportPackage,
+} from './dataPortability';
+
+export { ConsentManager } from './consentManager';
+export type {
+  ConsentScope,
+  ConsentRecord as ConsentManagerRecord,
+  ConsentHistoryEntry,
+} from './consentManager';
+
+export { AnonymousCredentialManager } from './anonymousCredentials';
+export type {
+  AnonymousCredential,
+  AttributeProof,
+  AnonymousPresentation,
+} from './anonymousCredentials';
