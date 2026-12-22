@@ -1,0 +1,2 @@
+# Pinned JSON-LD contexts are checked by SHA-256: never normalise line endings.
+sdk/contexts/*.jsonld -text
