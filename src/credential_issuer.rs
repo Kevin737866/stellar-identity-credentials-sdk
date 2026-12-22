@@ -7,6 +7,7 @@ use crate::audit_trail::{emit_audit_event, AuditEventType};
 use crate::batch_optimizer::{IndexAppender, IndexKey};
 use crate::contract_upgrade;
 use crate::event_index::{self, EventFilter, EventRecord, EventStreamPage, IndexedEventType};
+use crate::pause::{self, PauseError};
 use crate::rate_limiter::{self, RateLimitConfig, RateLimitStatus};
 use crate::reentrancy_guard::ReentrancyGuard;
 use crate::validation::{self, ValidationError};
@@ -157,6 +158,16 @@ pub enum CredentialIssuerError {
     CollectionLimitExceeded = 28,
     /// Caller is not the contract admin.
     NotAdmin = 29,
+    /// The contract is paused (emergency stop) and the operation is blocked.
+    ContractPaused = 30,
+}
+
+impl From<PauseError> for CredentialIssuerError {
+    fn from(e: PauseError) -> Self {
+        match e {
+            PauseError::ContractPaused => CredentialIssuerError::ContractPaused,
+        }
+    }
 }
 
 impl From<ValidationError> for CredentialIssuerError {
@@ -250,6 +261,9 @@ impl CredentialIssuer {
     /// Maximum number of issuances a single delegation may authorise.
     const MAX_DELEGATION_ISSUANCES: u32 = 10_000;
 
+    /// Issue a new credential.
+    ///
+    /// Blocked while the contract is paused (emergency stop).
     pub fn issue_credential(
         env: Env,
         issuer: Address,
@@ -259,6 +273,7 @@ impl CredentialIssuer {
         expiration_date: Option<u64>,
         proof: Bytes,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         // Per-issuer throttling with admin-configurable limits and trusted
@@ -454,6 +469,9 @@ impl CredentialIssuer {
         Ok(())
     }
 
+    /// Issue a schema-bound credential.
+    ///
+    /// Blocked while the contract is paused (emergency stop).
     pub fn issue_credential_with_schema(
         env: Env,
         issuer: Address,
@@ -464,6 +482,7 @@ impl CredentialIssuer {
         expiration_date: Option<u64>,
         proof: Bytes,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         // Schema-bound issuance is throttled under the same issuance budget so
@@ -542,6 +561,10 @@ impl CredentialIssuer {
     /// Throttled per caller: verification is the cheapest and most abusable
     /// entry point, and an unauthenticated read path is exactly what a spam /
     /// DoS vector looks like (#201).
+    ///
+    /// Deliberately NOT gated on the emergency pause: verification of
+    /// already-issued credentials remains available while the contract is
+    /// paused so relying parties can keep checking existing credentials.
     pub fn verify_credential(
         env: Env,
         caller: Address,
@@ -612,12 +635,16 @@ impl CredentialIssuer {
         Ok(true)
     }
 
+    /// Revoke a credential.
+    ///
+    /// Blocked while the contract is paused (emergency stop).
     pub fn revoke_credential(
         env: Env,
         issuer: Address,
         credential_id: Bytes,
         reason: Option<Bytes>,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         validation::require_non_zero_address(&env, &issuer)?;
@@ -763,6 +790,8 @@ impl CredentialIssuer {
     ///
     /// The result vector is positionally aligned with the input: an unknown id
     /// yields `false` rather than aborting the whole batch.
+    /// Batch verification is a read-only path and remains available while the
+    /// contract is paused.
     pub fn batch_verify_credentials(
         env: Env,
         caller: Address,
@@ -820,11 +849,13 @@ impl CredentialIssuer {
     ///
     /// If any credential fails validation the entire batch reverts (atomic).
     /// Maximum batch size is enforced by `MAX_BATCH_SIZE` (default 50).
+    /// Blocked while the contract is paused (emergency stop).
     pub fn batch_issue_credentials(
         env: Env,
         issuer: Address,
         items: Vec<BatchIssuanceItem>,
     ) -> Result<Vec<Bytes>, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         // One quota unit for the whole batch: a batch is a single user action.
@@ -908,6 +939,7 @@ impl CredentialIssuer {
         admin: Address,
         issuer: Address,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
         admin::only_admin(&env, &admin).map_err(|_| CredentialIssuerError::Unauthorized)?;
         validation::require_non_zero_address(&env, &issuer)?;
@@ -959,6 +991,7 @@ impl CredentialIssuer {
         admin: Address,
         issuer: Address,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
         admin::only_admin(&env, &admin).map_err(|_| CredentialIssuerError::Unauthorized)?;
         validation::require_non_zero_address(&env, &issuer)?;
@@ -1048,6 +1081,7 @@ impl CredentialIssuer {
         admin: Address,
         batch_size: u32,
     ) -> Result<u32, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
 
         validation::require_non_zero_address(&env, &admin)?;
@@ -1147,6 +1181,7 @@ impl CredentialIssuer {
         new_expiration_date: u64,
         new_proof: Bytes,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         Self::enforce_rate_limit(
@@ -1224,6 +1259,7 @@ impl CredentialIssuer {
         max_issuances: u32,
         expires_at: u64,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         delegator.require_auth();
 
         validation::require_non_zero_address(&env, &delegator)?;
@@ -1302,6 +1338,7 @@ impl CredentialIssuer {
         delegator: Address,
         auth_id: Bytes,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         delegator.require_auth();
 
         validation::require_non_zero_address(&env, &delegator)?;
@@ -1352,6 +1389,7 @@ impl CredentialIssuer {
         expiration_date: Option<u64>,
         proof: Bytes,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         delegate.require_auth();
 
         validation::require_non_zero_address(&env, &delegate)?;
@@ -1492,6 +1530,7 @@ impl CredentialIssuer {
         env: Env,
         issuer: Address,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         let registry_id = Self::generate_registry_id(&env, &issuer);
@@ -1599,6 +1638,7 @@ impl CredentialIssuer {
         registry_id: Bytes,
         reason: Option<Bytes>,
     ) -> Result<Bytes, CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         issuer.require_auth();
 
         validation::require_non_zero_address(&env, &issuer)?;
@@ -1979,6 +2019,7 @@ impl CredentialIssuer {
         caller: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         caller.require_auth();
         contract_upgrade::upgrade(&env, &caller, new_wasm_hash)
             .map_err(|_| CredentialIssuerError::Unauthorized)
@@ -2061,6 +2102,7 @@ impl CredentialIssuer {
         caller: Address,
         new_admin: Address,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         caller.require_auth();
         validation::require_non_zero_address(&env, &new_admin)?;
         admin::transfer_admin(&env, &caller, new_admin)
@@ -2092,6 +2134,7 @@ impl CredentialIssuer {
         operation: Symbol,
         config: RateLimitConfig,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
         rate_limiter::set_limit(&env, &admin, operation, config).map_err(Into::into)?;
 
@@ -2124,6 +2167,7 @@ impl CredentialIssuer {
         admin: Address,
         operation: Symbol,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
         rate_limiter::clear_limit(&env, &admin, operation).map_err(Into::into)?;
 
@@ -2145,6 +2189,7 @@ impl CredentialIssuer {
         address: Address,
         exempt: bool,
     ) -> Result<(), CredentialIssuerError> {
+        pause::require_not_paused(&env)?;
         admin.require_auth();
         validation::require_non_zero_address(&env, &address)?;
         if exempt {
@@ -2217,6 +2262,42 @@ impl CredentialIssuer {
     /// Total number of indexed events recorded.
     pub fn get_event_count(env: Env) -> u64 {
         event_index::event_count(&env)
+    }
+
+    // -----------------------------------------------------------------------
+    // Emergency pause (#498)
+    // -----------------------------------------------------------------------
+
+    /// Pause the contract. Admin only.
+    ///
+    /// While paused, every state-changing entry point returns
+    /// `CredentialIssuerError::ContractPaused`. Read-only entry points
+    /// (`verify_credential`, `batch_verify_credentials`, `get_credential`,
+    /// pagination queries, status lookups) remain available so relying parties
+    /// can keep verifying already-issued credentials.
+    pub fn pause(
+        env: Env,
+        admin: Address,
+        reason: Bytes,
+    ) -> Result<(), CredentialIssuerError> {
+        admin.require_auth();
+        pause::pause(&env, &admin, reason).map_err(Into::into)
+    }
+
+    /// Lift the emergency pause. Admin only.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), CredentialIssuerError> {
+        admin.require_auth();
+        pause::unpause(&env, &admin).map_err(Into::into)
+    }
+
+    /// Whether the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        pause::is_paused(&env)
+    }
+
+    /// Current pause state, including reason and the pausing account.
+    pub fn get_pause_state(env: Env) -> pause::PauseState {
+        pause::get_pause_state(&env)
     }
 }
 
@@ -3489,6 +3570,274 @@ mod tests {
             .unwrap(),
             CredentialIssuerError::EmptyField
         );
+    }
+
+    // ── Emergency pause (#498) ─────────────────────────────────────────
+
+    fn pause_contract(env: &Env, host: &Address, admin: &Address) {
+        frame(env, host, || {
+            CredentialIssuer::pause(
+                env.clone(),
+                admin.clone(),
+                Bytes::from_slice(env, b"emergency"),
+            )
+        })
+        .expect("pause must succeed");
+    }
+
+    fn unpause_contract(env: &Env, host: &Address, admin: &Address) {
+        frame(env, host, || {
+            CredentialIssuer::unpause(env.clone(), admin.clone())
+        })
+        .expect("unpause must succeed");
+    }
+
+    #[test]
+    fn test_pause_state_is_queryable() {
+        let (env, host, admin) = setup_env_with_admin();
+        assert!(!frame(&env, &host, || CredentialIssuer::is_paused(
+            env.clone()
+        )));
+
+        pause_contract(&env, &host, &admin);
+
+        assert!(frame(&env, &host, || CredentialIssuer::is_paused(
+            env.clone()
+        )));
+        let state = frame(&env, &host, || {
+            CredentialIssuer::get_pause_state(env.clone())
+        });
+        assert!(state.paused);
+        assert_eq!(state.reason, Bytes::from_slice(&env, b"emergency"));
+        assert_eq!(state.paused_by, Some(admin));
+    }
+
+    #[test]
+    fn test_pause_blocks_issue_credential() {
+        let (env, host, admin) = setup_env_with_admin();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        pause_contract(&env, &host, &admin);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::issue_credential(
+                env.clone(),
+                issuer.clone(),
+                subject.clone(),
+                make_cred_type(&env),
+                Bytes::from_slice(&env, b"{}"),
+                None,
+                Bytes::from_slice(&env, b"p"),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        issue_one(&env, &host, &issuer, &subject);
+    }
+
+    #[test]
+    fn test_pause_blocks_revoke_credential() {
+        let (env, host, admin) = setup_env_with_admin();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let id = issue_one(&env, &host, &issuer, &subject);
+        pause_contract(&env, &host, &admin);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::revoke_credential(env.clone(), issuer.clone(), id.clone(), None)
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        frame(&env, &host, || {
+            CredentialIssuer::revoke_credential(env.clone(), issuer, id, None)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_pause_blocks_batch_issue() {
+        let (env, host, admin) = setup_env_with_admin();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        pause_contract(&env, &host, &admin);
+
+        let items: Vec<BatchIssuanceItem> = vec![
+            &env,
+            BatchIssuanceItem {
+                subject: subject.clone(),
+                credential_type: make_cred_type(&env),
+                credential_data: Bytes::from_slice(&env, b"{}"),
+                expiration_date: None,
+                proof: Bytes::from_slice(&env, b"p"),
+            },
+        ];
+        let err = frame(&env, &host, || {
+            CredentialIssuer::batch_issue_credentials(env.clone(), issuer.clone(), items.clone())
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        frame(&env, &host, || {
+            CredentialIssuer::batch_issue_credentials(env.clone(), issuer, items)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_pause_blocks_delegation_mutations() {
+        let (env, host, admin) = setup_env_with_admin();
+        let delegator = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let expires = env.ledger().timestamp() + 10_000;
+
+        let auth_id = frame(&env, &host, || {
+            CredentialIssuer::authorize_delegation(
+                env.clone(),
+                delegator.clone(),
+                delegate.clone(),
+                make_cred_type(&env),
+                5,
+                expires,
+            )
+        })
+        .unwrap();
+
+        pause_contract(&env, &host, &admin);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::authorize_delegation(
+                env.clone(),
+                delegator.clone(),
+                delegate.clone(),
+                make_cred_type(&env),
+                5,
+                expires,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::revoke_delegation(env.clone(), delegator.clone(), auth_id.clone())
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        frame(&env, &host, || {
+            CredentialIssuer::revoke_delegation(env.clone(), delegator, auth_id)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_pause_blocks_revocation_registry_writes() {
+        let (env, host, admin) = setup_env_with_admin();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let id = issue_one(&env, &host, &issuer, &subject);
+        let registry_id = frame(&env, &host, || {
+            CredentialIssuer::create_revocation_registry(env.clone(), issuer.clone())
+        })
+        .unwrap();
+
+        pause_contract(&env, &host, &admin);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::create_revocation_registry(env.clone(), issuer.clone())
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::batch_revoke_credentials(
+                env.clone(),
+                issuer.clone(),
+                vec![&env, id.clone()],
+                registry_id.clone(),
+                None,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        frame(&env, &host, || {
+            CredentialIssuer::batch_revoke_credentials(
+                env.clone(),
+                issuer,
+                vec![&env, id],
+                registry_id,
+                None,
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_pause_blocks_upgrade() {
+        let (env, host, admin) = setup_env_with_admin();
+        let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+        pause_contract(&env, &host, &admin);
+
+        let err = frame(&env, &host, || {
+            CredentialIssuer::upgrade(env.clone(), admin.clone(), wasm_hash.clone())
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::ContractPaused);
+
+        unpause_contract(&env, &host, &admin);
+        // Upgrade is no longer paused; it fails only because the upgrade
+        // module was never initialised.
+        let err = frame(&env, &host, || {
+            CredentialIssuer::upgrade(env.clone(), admin, wasm_hash)
+        })
+        .unwrap_err();
+        assert_eq!(err, CredentialIssuerError::Unauthorized);
+    }
+
+    #[test]
+    fn test_reads_and_verification_remain_available_while_paused() {
+        let (env, host, admin) = setup_env_with_admin();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let verifier = Address::generate(&env);
+        let id = issue_one(&env, &host, &issuer, &subject);
+
+        pause_contract(&env, &host, &admin);
+
+        assert!(frame(&env, &host, || {
+            CredentialIssuer::verify_credential(env.clone(), verifier.clone(), id.clone())
+        })
+        .unwrap());
+        assert!(frame(&env, &host, || {
+            CredentialIssuer::get_credential(env.clone(), id.clone())
+        })
+        .is_ok());
+        assert_eq!(
+            frame(&env, &host, || {
+                CredentialIssuer::get_issuer_credentials(env.clone(), issuer.clone())
+            })
+            .len(),
+            1
+        );
+        assert_eq!(
+            frame(&env, &host, || {
+                CredentialIssuer::get_credentials_by_subject(env.clone(), subject.clone(), 0, 10)
+            })
+            .total,
+            1
+        );
+        let results = frame(&env, &host, || {
+            CredentialIssuer::batch_verify_credentials(env.clone(), verifier, vec![&env, id])
+        })
+        .unwrap();
+        assert!(results.get(0).unwrap());
     }
 
     #[test]

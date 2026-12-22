@@ -27,6 +27,39 @@ export type {
 } from './compatibility';
 export { createPortableSchema, verifyPortableSchema } from './schemaPortability';
 export {
+  VC_V2_CONTEXT,
+  VC_V1_CONTEXT,
+  PINNED_CONTEXTS,
+  STELLAR_CREDENTIAL_ID_PREFIX,
+  STELLAR_STATUS_TYPE,
+  VcDataModelError,
+  validateW3CCredential,
+  validateW3CPresentation,
+  toW3CCredential,
+  fromW3CCredential,
+  toW3CPresentation,
+  canonicalize,
+  toStellarDid,
+  fromStellarDid,
+  stellarDidDocument,
+  createCredentialJwt,
+  createPresentationJwt,
+} from './vcDataModel';
+export type {
+  VcDataModelVersion,
+  PinnedContext,
+  JsonLdContext,
+  W3CCredentialSubject,
+  W3CTypedObject,
+  // Aliased: dataPortability exports its own (legacy) W3CVerifiableCredential.
+  W3CVerifiableCredential as VcDataModelCredential,
+  W3CVerifiablePresentation as VcDataModelPresentation,
+  VcValidationResult,
+  ToW3COptions,
+  FromW3COptions,
+  Ed25519KeySource,
+} from './vcDataModel';
+export {
   aggregateReputationCategories,
   getReputationCategoryBreakdown,
   recalculateDecayedScore,
@@ -679,3 +712,9 @@ export type {
   AttributeProof,
   AnonymousPresentation,
 } from './anonymousCredentials';
+// Issue #445 — rich batch proof verification result types
+export type {
+  ProofOutcomeKind,
+  RichVerificationResult,
+  BatchProofVerificationResult,
+} from './types';

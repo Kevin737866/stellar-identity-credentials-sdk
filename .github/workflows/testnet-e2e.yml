@@ -1,10 +1,11 @@
 name: Testnet E2E Integration Tests
 
+# Non-gating workflow (slow / environment-dependent).
+# Runs on a daily schedule and manual dispatch only so live Stellar Testnet RPC
+# outages or missing secrets do not block PR merges or pollute default branch
+# required checks. See docs/ci-triage.md.
+
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
   workflow_dispatch:
   schedule:
     # Run daily at 02:00 UTC to catch network regression
@@ -56,14 +57,22 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
-      - name: Run SDK Testnet E2E Tests
+      - name: Build SDK (fails fast on TS errors)
+        run: npm run build
+
+      - name: Run real Testnet E2E harness against testnet
         env:
           SOROBAN_RPC_URL: ${{ env.SOROBAN_RPC_URL }}
           TESTNET_SECRET_KEY: ${{ secrets.TESTNET_SECRET_KEY }}
+          DID_REGISTRY: ${{ secrets.DID_REGISTRY }}
+          CRED_ISSUER: ${{ secrets.CRED_ISSUER }}
+          REPUTATION_SCORE: ${{ secrets.REPUTATION_SCORE }}
+          ZK_ATTESTATION: ${{ secrets.ZK_ATTESTATION }}
+          COMPLIANCE: ${{ secrets.COMPLIANCE }}
         run: |
-          npx jest sdk/src/__tests__/testnetE2E.test.ts --verbose --runInBand 2>&1 | tee testnet-sdk-output.txt
+          npx ts-node scripts/run-testnet-e2e.ts 2>&1 | tee testnet-sdk-output.txt
 
       - name: Report SDK Testnet Results
         if: always()
@@ -71,7 +80,8 @@ jobs:
           echo "### Stellar Testnet E2E (TypeScript SDK) Results" >> $GITHUB_STEP_SUMMARY
           echo "| Workflow | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|---|---|" >> $GITHUB_STEP_SUMMARY
-          echo "| 1. DID -> KYC -> Verify -> Reputation -> Revoke | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY
-          echo "| 2. Multi-sig DID -> Create Op -> Sign -> Execute | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY
-          echo "| 3. Credential Offer -> Accept -> Verify | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY
-          echo "| 4. DID Recovery -> Initiate -> Approve -> Execute | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY
+          grep -q "DID created on-chain" testnet-sdk-output.txt && echo "| 1. DID -> KYC -> Verify -> Reputation -> Revoke | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY || echo "| 1. DID -> KYC -> Verify -> Reputation -> Revoke | ❌ FAILED |" >> $GITHUB_STEP_SUMMARY
+          grep -q "Multi-sig DID created" testnet-sdk-output.txt && echo "| 2. Multi-sig DID -> Create Op -> Sign -> Execute | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY || echo "| 2. Multi-sig DID -> Create Op -> Sign -> Execute | ❌ FAILED |" >> $GITHUB_STEP_SUMMARY
+          grep -q "Credential offer issued" testnet-sdk-output.txt && echo "| 3. Credential Offer -> Accept -> Verify | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY || echo "| 3. Credential Offer -> Accept -> Verify | ❌ FAILED |" >> $GITHUB_STEP_SUMMARY
+          grep -q "Recovery DID created" testnet-sdk-output.txt && echo "| 4. DID Recovery -> Initiate -> Approve -> Execute | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY || echo "| 4. DID Recovery -> Initiate -> Approve -> Execute | ❌ FAILED |" >> $GITHUB_STEP_SUMMARY
+          grep -q "ZK proof generated" testnet-sdk-output.txt && echo "| ZK proof round trip | ✅ PASSED |" >> $GITHUB_STEP_SUMMARY || echo "| ZK proof round trip | ❌ FAILED |" >> $GITHUB_STEP_SUMMARY

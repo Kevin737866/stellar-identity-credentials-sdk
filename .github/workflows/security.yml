@@ -28,10 +28,11 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Run cargo audit
-        run: cargo audit --json > vulnerability-report-rust.json || true
+        run: cargo audit --json > vulnerability-report-rust.json
 
       - name: Upload Rust vulnerability report
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: vulnerability-report-rust
           path: vulnerability-report-rust.json
@@ -39,14 +40,24 @@ jobs:
 
       - name: Fail on critical/high Rust vulnerabilities
         run: |
-          CRITICAL=$(cat vulnerability-report-rust.json | python3 -c "
+          python3 << 'EOF'
           import json, sys
-          data = json.load(sys.stdin)
+          try:
+              with open('vulnerability-report-rust.json') as f:
+                  data = json.load(f)
+          except FileNotFoundError:
+              print("No cargo audit report found.")
+              sys.exit(1)
           vulns = data.get('vulnerabilities', {}).get('list', [])
-          critical = [v for v in vulns if v.get('advisory', {}).get('cvss', '') and float(v['advisory']['cvss'].split('/')[0].replace('CVSS:','').split(':')[-1] or 0) >= 9.0]
-          print(len(critical))
-          " 2>/dev/null || echo "0")
-          echo "Critical vulnerabilities: $CRITICAL"
+          high = [v for v in vulns if float((v.get('advisory', {}) or {}).get('cvss', 'CVSS:0/0').split('/')[-1] or 0) >= 7.0]
+          for v in high:
+              adv = v.get('advisory', {})
+              print(f"::error::Rust advisory {adv.get('id','?')}: {adv.get('title','?')} (CVSS {adv.get('cvss','?')})")
+          if high:
+              print(f"\n{len(high)} high/critical Rust vulnerabilities found.")
+              sys.exit(1)
+          print("No high/critical Rust vulnerabilities found.")
+          EOF
 
   npm-audit:
     name: Node.js Dependency Audit
@@ -61,18 +72,19 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Run npm audit
+      - name: Run npm audit (capture report, do not fail yet)
         run: npm audit --json > vulnerability-report-npm.json || true
 
       - name: Upload npm vulnerability report
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: vulnerability-report-npm
           path: vulnerability-report-npm.json
           retention-days: 90
 
-      - name: Fail on critical npm vulnerabilities
-        run: npm audit --audit-level=critical
+      - name: Fail on critical/high npm vulnerabilities
+        run: npm audit --audit-level=high
 
   codeql:
     name: CodeQL Analysis

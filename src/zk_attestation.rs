@@ -137,6 +137,49 @@ pub struct BatchVerificationReport {
     pub failed_proof_ids: Vec<Bytes>,
 }
 
+/// Typed reason for each per-proof outcome, so callers can distinguish a
+/// transient failure (Expired) from a permanent one (VerificationFailed) and
+/// from a configuration problem (CircuitInactive, NotFound).
+///
+/// The variants map one-to-one with the conditions checked in
+/// `verify_proof_rich` and `batch_verify_proofs_rich`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub enum ProofOutcome {
+    /// Cryptographic verification passed and the proof is within its validity window.
+    Valid,
+    /// The proof's `expires_at` timestamp is in the past.
+    Expired,
+    /// No proof with the given id exists in storage.
+    NotFound,
+    /// The circuit referenced by the proof has been deactivated.
+    CircuitInactive,
+    /// The cryptographic check itself failed (bad pairing, wrong inputs, etc.).
+    VerificationFailed,
+    /// The proof's nullifier has already been recorded as consumed.
+    NullifierReuse,
+}
+
+/// Per-proof result returned by `verify_proof_rich` and `batch_verify_proofs_rich`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProofVerificationDetail {
+    pub proof_id: Bytes,
+    pub outcome: ProofOutcome,
+    /// Convenience boolean: true only when outcome is `ProofOutcome::Valid`.
+    pub valid: bool,
+}
+
+/// Rich batch result that pairs every input id with its typed outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct RichBatchVerificationReport {
+    pub proof_count: u32,
+    /// True only when every proof's outcome is `ProofOutcome::Valid`.
+    pub all_valid: bool,
+    pub results: Vec<ProofVerificationDetail>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ZKAttestationRecord {
@@ -596,6 +639,180 @@ impl ZKAttestationContract {
             results.push_back(is_valid);
         }
         results
+    }
+
+    /// Determine the typed outcome for a single proof without consuming the
+    /// nullifier or emitting events. Used internally by the rich batch path.
+    fn classify_proof(env: &Env, proof_id: Bytes) -> ProofVerificationDetail {
+        // 1. Existence check.
+        let proof: ZKProof = match env
+            .storage()
+            .persistent()
+            .get(&ZkKey::Proof(proof_id.clone()))
+        {
+            Some(p) => p,
+            None => {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::NotFound,
+                    valid: false,
+                }
+            }
+        };
+
+        // 2. Expiry check.
+        if let Some(expires_at) = proof.expires_at {
+            if env.ledger().timestamp() > expires_at {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::Expired,
+                    valid: false,
+                };
+            }
+        }
+
+        // 3. Nullifier reuse check.
+        if env
+            .storage()
+            .persistent()
+            .has(&ZkKey::Nullifier(proof.nullifier.clone()))
+        {
+            // A nullifier entry is written at submit time and is only
+            // meaningful if the same nullifier appears on a *different* proof.
+            // We check by confirming the stored record does NOT point back to
+            // this proof_id.
+            if let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<ZkKey, NullifierRecord>(&ZkKey::Nullifier(proof.nullifier.clone()))
+            {
+                if record.proof_id != proof_id {
+                    return ProofVerificationDetail {
+                        proof_id,
+                        outcome: ProofOutcome::NullifierReuse,
+                        valid: false,
+                    };
+                }
+            }
+        }
+
+        // 4. Circuit activity check.
+        let circuit: ZKCircuit = match env
+            .storage()
+            .persistent()
+            .get(&ZkKey::Circuit(proof.circuit_id.clone()))
+        {
+            Some(c) => c,
+            None => {
+                return ProofVerificationDetail {
+                    proof_id,
+                    outcome: ProofOutcome::NotFound,
+                    valid: false,
+                }
+            }
+        };
+
+        if !circuit.active {
+            return ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::CircuitInactive,
+                valid: false,
+            };
+        }
+
+        // 5. Cryptographic check.
+        match Self::verify_zk_proof(
+            env,
+            &circuit.verifier_key,
+            &proof.public_inputs,
+            &proof.proof_bytes,
+        ) {
+            Ok(true) => ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::Valid,
+                valid: true,
+            },
+            _ => ProofVerificationDetail {
+                proof_id,
+                outcome: ProofOutcome::VerificationFailed,
+                valid: false,
+            },
+        }
+    }
+
+    /// Single-proof verification with a typed outcome.
+    ///
+    /// Returns the proof id alongside the outcome so callers do not have to
+    /// correlate the result with their input by position. The boolean field
+    /// `valid` mirrors `Ok(true)` from `verify_proof` for callers that only
+    /// need a boolean but want to avoid a separate call.
+    pub fn verify_proof_rich(
+        env: Env,
+        proof_id: Bytes,
+    ) -> Result<ProofVerificationDetail, ZKAttestationError> {
+        let detail = Self::classify_proof(&env, proof_id);
+
+        env.events().publish(
+            (Symbol::new(&env, "ProofVerifiedRich"),),
+            (detail.proof_id.clone(), detail.valid),
+        );
+
+        Ok(detail)
+    }
+
+    /// Batch verification that returns a typed outcome per proof.
+    ///
+    /// Unlike `batch_verify_proofs`, each entry in the returned vector carries
+    /// the proof id and a reason so callers can distinguish expired proofs from
+    /// cryptographically invalid ones without re-running single verification.
+    /// The top-level `all_valid` flag is a convenience projection equivalent to
+    /// `results.iter().all(|r| r.valid)`.
+    pub fn batch_verify_proofs_rich(
+        env: Env,
+        proof_ids: Vec<Bytes>,
+    ) -> Result<RichBatchVerificationReport, ZKAttestationError> {
+        let count = proof_ids.len();
+
+        if count == 0 {
+            return Err(ZKAttestationError::EmptyBatch);
+        }
+        if count > MAX_BATCH_SIZE {
+            return Err(ZKAttestationError::BatchTooLarge);
+        }
+
+        // Reject duplicate ids to prevent inflating or masking results.
+        let mut seen: Vec<Bytes> = Vec::new(&env);
+        for i in 0..count {
+            let id = proof_ids.get(i).ok_or(ZKAttestationError::NotFound)?;
+            for prior in seen.iter() {
+                if prior == id {
+                    return Err(ZKAttestationError::DuplicateProof);
+                }
+            }
+            seen.push_back(id);
+        }
+
+        let mut results: Vec<ProofVerificationDetail> = Vec::new(&env);
+        let mut all_valid = true;
+
+        for proof_id in proof_ids.iter() {
+            let detail = Self::classify_proof(&env, proof_id);
+            if !detail.valid {
+                all_valid = false;
+            }
+            results.push_back(detail);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "BatchVerifiedRich"),),
+            (count, all_valid),
+        );
+
+        Ok(RichBatchVerificationReport {
+            proof_count: count,
+            all_valid,
+            results,
+        })
     }
 
     // -----------------------------------------------------------------------

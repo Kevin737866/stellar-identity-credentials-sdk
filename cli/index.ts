@@ -26,6 +26,17 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { Keypair } from 'stellar-sdk';
 
+// Read version from package.json — single source of truth (#462)
+const PKG_PATH = path.join(__dirname, '..', 'package.json');
+const CLI_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(PKG_PATH, 'utf-8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
+
 // ─── ANSI color helpers ────────────────────────────────────────────────────────
 
 const C = {
@@ -2953,7 +2964,7 @@ function showHelp(): void {
 async function mainMenu(cfg: CliConfig): Promise<void> {
   while (true) {
     // Print header with status bar
-    log(`\n${C.bold}${C.bgCyan}${C.white}  Stellar Identity SDK CLI  ${C.reset} ${C.dim}v1.0.0${C.reset}`);
+    log(`\n${C.bold}${C.bgCyan}${C.white}  Stellar Identity SDK CLI  ${C.reset} ${C.dim}v${CLI_VERSION}${C.reset}`);
     log(`${C.dim}Network: ${C.reset}${C.cyan}${cfg.network}${C.reset}  ${C.dim}│  RPC: ${cfg.rpcUrl || '(default)'}  │  Keypairs: ${Object.keys(cfg.savedKeypairs).length}${C.reset}`);
 
     const c = await menu('Main Menu', [
@@ -3015,7 +3026,7 @@ async function main(): Promise<void> {
   }
 
   if (args[0] === '--version' || args[0] === '-v') {
-    log('stellar-identity-cli v1.0.0');
+    log(`stellar-identity-cli v${CLI_VERSION}`);
     rl.close();
     return;
   }
@@ -3032,7 +3043,7 @@ async function main(): Promise<void> {
   log(`${C.bold}${C.cyan}`);
   log('  ╔══════════════════════════════════════════════════════════╗');
   log('  ║   ⭐  Stellar Identity Credentials SDK                  ║');
-  log('  ║       Interactive CLI — v1.0.0                          ║');
+  log(`  ║       Interactive CLI — v${CLI_VERSION}                          ║`);
   log('  ╠══════════════════════════════════════════════════════════╣');
   log('  ║  Deploy contracts  ·  Manage DIDs  ·  Issue credentials ║');
   log('  ║  Reputation scoring  ·  ZK proofs  ·  Compliance        ║');

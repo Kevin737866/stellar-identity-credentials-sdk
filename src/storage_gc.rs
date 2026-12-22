@@ -29,6 +29,27 @@
 //! [`collect_garbage`] only removes entries whose recorded `expires_at` is in
 //! the past.  Entries that are still live are counted as `skipped_live` and
 //! left untouched.
+//!
+//! # Lifecycle policy (ISSUE-128)
+//!
+//! GC and the identity contracts share one lifecycle contract:
+//!
+//! * **Protected (immortal while active)** — DID documents, credentials that
+//!   are still referenced by a live status list, reputation state, and
+//!   revocation/status snapshots.  These live in protected domains
+//!   ([`domain_is_protected`]) and are never swept by an operational
+//!   collection job; a collection run against them fails with
+//!   [`GcError::DomainNotCollectable`].  Individual candidates may also be
+//!   marked protected via [`GcCandidate::protected`], in which case they are
+//!   skipped even inside a collectable domain.
+//! * **Collectable after an idle period** — expired credentials no longer
+//!   referenced by a live status list, expired proofs, orphaned cache entries
+//!   and nullifiers past their retention window.  A candidate is only
+//!   collectable once `now > expires_at`, where `expires_at` is the end of the
+//!   record's idle period (see [`idle_expiry`]).
+//!
+//! Collection is bounded per call by `batch_size` (capped at
+//! [`MAX_BATCH_SIZE`]) and [`GcResult`] reports exactly what was removed.
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, Bytes, Env, Symbol, Vec,
@@ -90,11 +111,16 @@ pub enum StorageDomain {
 pub struct GcCandidate {
     /// Opaque key of the entry within the caller's storage namespace.
     pub key: Bytes,
-    /// Unix timestamp at which the entry stops being valid.
+    /// Unix timestamp at which the entry stops being valid (the end of its
+    /// idle period for records that expire on idleness).
     pub expires_at: u64,
     /// Number of persistent storage slots the entry occupies, used to report
     /// the reclaimed footprint.
     pub footprint_entries: u32,
+    /// `true` when the record is protected by the lifecycle policy (for
+    /// example a DID document while active, or a credential still referenced
+    /// by a live status list).  Protected records are never collected.
+    pub protected: bool,
 }
 
 /// The result of a single collection run.
@@ -105,6 +131,8 @@ pub struct GcResult {
     pub collected: u32,
     /// Entries left in place because they are still live.
     pub skipped_live: u32,
+    /// Entries left in place because the lifecycle policy protects them.
+    pub skipped_protected: u32,
     /// Estimated number of persistent storage slots reclaimed.
     pub entries_reclaimed: u32,
     /// `true` when `batch_size` was hit and more work remains.
@@ -119,6 +147,7 @@ impl GcResult {
         Self {
             collected: 0,
             skipped_live: 0,
+            skipped_protected: 0,
             entries_reclaimed: 0,
             has_more: false,
             evaluated_at,
@@ -129,6 +158,7 @@ impl GcResult {
     pub fn absorb(&mut self, other: &GcResult) {
         self.collected += other.collected;
         self.skipped_live += other.skipped_live;
+        self.skipped_protected += other.skipped_protected;
         self.entries_reclaimed += other.entries_reclaimed;
         if other.has_more {
             self.has_more = true;
@@ -228,6 +258,17 @@ pub fn is_expired(expires_at: u64, now: u64) -> bool {
     now > expires_at
 }
 
+/// End of the idle period for a record last touched at `last_activity`.
+///
+/// A record becomes eligible for collection once the ledger timestamp passes
+/// the returned value.  Records that are protected by the lifecycle policy
+/// (DID documents, referenced credentials, reputation state) must be marked
+/// `protected` on their [`GcCandidate`] and are never collected regardless of
+/// this value.
+pub fn idle_expiry(last_activity: u64, idle_ledgers: u32) -> u64 {
+    last_activity.saturating_add(idle_ledgers as u64)
+}
+
 /// Returns `true` when `domain` holds live identity records that must never
 /// be swept by an operational collection job.
 pub fn domain_is_protected(domain: &StorageDomain) -> bool {
@@ -235,6 +276,14 @@ pub fn domain_is_protected(domain: &StorageDomain) -> bool {
         domain,
         StorageDomain::Credentials | StorageDomain::Revocation
     )
+}
+
+/// Decide whether a single candidate may be removed at `now`.
+///
+/// Protected records are never collectable, even when their `expires_at` is
+/// in the past.
+pub fn is_collectable(candidate: &GcCandidate, now: u64) -> bool {
+    !candidate.protected && is_expired(candidate.expires_at, now)
 }
 
 /// The authorised maintainer for registration and collection runs, if set.
@@ -305,7 +354,9 @@ pub fn collect_garbage(
             return Err(GcError::InvalidCandidate);
         }
 
-        if is_expired(candidate.expires_at, now) {
+        if candidate.protected {
+            result.skipped_protected += 1;
+        } else if is_expired(candidate.expires_at, now) {
             result.collected += 1;
             result.entries_reclaimed += candidate.footprint_entries;
         } else {
@@ -324,7 +375,7 @@ pub fn partition_candidates(env: &Env, candidates: &Vec<GcCandidate>) -> (Vec<By
     let mut expired = Vec::new(env);
     let mut live = Vec::new(env);
     for candidate in candidates.iter() {
-        if is_expired(candidate.expires_at, now) {
+        if is_collectable(&candidate, now) {
             expired.push_back(candidate.key.clone());
         } else {
             live.push_back(candidate.key.clone());
@@ -372,6 +423,7 @@ pub fn record_collection(
             result.entries_reclaimed,
             run,
             result.has_more,
+            result.skipped_protected,
         ),
     );
 
@@ -678,6 +730,16 @@ mod tests {
             key: Bytes::from_slice(env, &[id]),
             expires_at,
             footprint_entries: 1,
+            protected: false,
+        }
+    }
+
+    fn protected_candidate(env: &Env, id: u8, expires_at: u64) -> GcCandidate {
+        GcCandidate {
+            key: Bytes::from_slice(env, &[id]),
+            expires_at,
+            footprint_entries: 1,
+            protected: true,
         }
     }
 
@@ -779,6 +841,7 @@ mod tests {
             key: Bytes::from_slice(&env, &[1]),
             expires_at: NOW - 1,
             footprint_entries: 0,
+            protected: false,
         });
         assert_eq!(
             collect_garbage(&env, &list, 10),
@@ -794,11 +857,13 @@ mod tests {
             key: Bytes::from_slice(&env, &[1]),
             expires_at: NOW - 1,
             footprint_entries: 3,
+            protected: false,
         });
         list.push_back(GcCandidate {
             key: Bytes::from_slice(&env, &[2]),
             expires_at: NOW - 1,
             footprint_entries: 4,
+            protected: false,
         });
         let result = collect_garbage(&env, &list, 10).unwrap();
         assert_eq!(result.collected, 2);
@@ -874,5 +939,164 @@ mod tests {
             DEFAULT_BATCH_SIZE,
         );
         assert_eq!(result, Err(GcError::DomainNotCollectable));
+    }
+
+    #[test]
+    fn register_candidates_refuses_protected_domain() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        set_admin(&env, admin.clone()).unwrap();
+        env.mock_all_auths();
+        let list = candidates(&env, &[(1, NOW - 1)]);
+        let result = StorageGarbageCollector::register_candidates(
+            env.clone(),
+            StorageDomain::Revocation,
+            list,
+        );
+        assert_eq!(result, Err(GcError::DomainNotCollectable));
+    }
+
+    #[test]
+    fn protected_records_are_never_collected() {
+        let env = setup_env();
+        let mut list = Vec::new(&env);
+        // A protected record whose expiry is long past must still survive.
+        list.push_back(protected_candidate(&env, 1, NOW - 10_000));
+        list.push_back(candidate(&env, 2, NOW - 1));
+        let result = collect_garbage(&env, &list, 10).unwrap();
+        assert_eq!(result.collected, 1);
+        assert_eq!(result.skipped_protected, 1);
+        assert_eq!(result.skipped_live, 0);
+        assert_eq!(result.entries_reclaimed, 1);
+
+        let (expired, live) = partition_candidates(&env, &list);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired.get(0).unwrap(), Bytes::from_slice(&env, &[2]));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live.get(0).unwrap(), Bytes::from_slice(&env, &[1]));
+    }
+
+    #[test]
+    fn idle_expiry_marks_end_of_idle_period() {
+        let exp = idle_expiry(NOW, 100);
+        assert_eq!(exp, NOW + 100);
+        assert!(!is_expired(exp, NOW + 100));
+        assert!(is_expired(exp, NOW + 101));
+    }
+
+    /// Advance the ledger timestamp by `delta` seconds.
+    fn advance(env: &Env, delta: u64) {
+        let mut info = env.ledger().get();
+        info.timestamp += delta;
+        env.ledger().set(info);
+    }
+
+    /// Mixed-population lifecycle test: an active DID document, an active
+    /// credential, an expired credential and an orphaned cache entry.  Only
+    /// the expired credential and the orphaned cache entry may be removed.
+    #[test]
+    fn mixed_population_lifecycle_removes_only_dead_records() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        set_admin(&env, admin.clone()).unwrap();
+        env.mock_all_auths();
+
+        // Active DID document: protected, no expiry.
+        let did = protected_candidate(&env, 1, u64::MAX);
+        // Active credential: protected while referenced by a live status list.
+        let active_cred = protected_candidate(&env, 2, NOW + 1_000);
+        // Expired credential: idle period ended 10s ago.
+        let expired_cred = candidate(&env, 3, NOW - 10);
+        // Orphaned cache entry: idle period ended 5s ago.
+        let orphan_cache = candidate(&env, 4, NOW - 5);
+
+        let mut list = Vec::new(&env);
+        list.push_back(did.clone());
+        list.push_back(active_cred.clone());
+        list.push_back(expired_cred.clone());
+        list.push_back(orphan_cache.clone());
+
+        // Advance the ledger past the expired credential's idle period.
+        advance(&env, 20);
+
+        let result = collect_garbage(&env, &list, MAX_BATCH_SIZE).unwrap();
+        assert_eq!(result.collected, 2);
+        assert_eq!(result.skipped_protected, 2);
+        assert_eq!(result.skipped_live, 0);
+        assert_eq!(result.entries_reclaimed, 2);
+        assert!(!result.has_more);
+
+        let (expired, live) = partition_candidates(&env, &list);
+        assert_eq!(expired.len(), 2);
+        assert_eq!(expired.get(0).unwrap(), expired_cred.key);
+        assert_eq!(expired.get(1).unwrap(), orphan_cache.key);
+        // The live identity records continue to resolve.
+        assert_eq!(live.len(), 2);
+        assert_eq!(live.get(0).unwrap(), did.key);
+        assert_eq!(live.get(1).unwrap(), active_cred.key);
+    }
+
+    /// Collection is bounded per call and reports exactly what it removed,
+    /// even when the population contains protected records.
+    #[test]
+    fn collection_is_bounded_and_reports_exact_removals() {
+        let env = setup_env();
+        let mut list = Vec::new(&env);
+        list.push_back(protected_candidate(&env, 1, NOW - 100));
+        list.push_back(candidate(&env, 2, NOW - 100));
+        list.push_back(candidate(&env, 3, NOW - 100));
+        list.push_back(candidate(&env, 4, NOW - 100));
+
+        // First batch of 2 inspects only the first two candidates.
+        let first = collect_garbage(&env, &list, 2).unwrap();
+        assert_eq!(first.collected, 1);
+        assert_eq!(first.skipped_protected, 1);
+        assert_eq!(first.entries_reclaimed, 1);
+        assert!(first.has_more);
+
+        // Second batch of 2 inspects the remaining two candidates.
+        let second = collect_garbage(&env, &list, 2).unwrap();
+        assert_eq!(second.collected, 2);
+        assert_eq!(second.skipped_protected, 0);
+        assert_eq!(second.entries_reclaimed, 2);
+        assert!(!second.has_more);
+
+        let mut total = first;
+        total.absorb(&second);
+        assert_eq!(total.collected, 3);
+        assert_eq!(total.skipped_protected, 1);
+        assert_eq!(total.entries_reclaimed, 3);
+    }
+
+    /// Gas/cost measurement per collection batch: the cost of a batch is
+    /// bounded by `batch_size`, independent of the total population size.
+    #[test]
+    fn batch_cost_is_bounded_by_batch_size() {
+        let env = setup_env();
+        let mut small = Vec::new(&env);
+        for i in 0..10u8 {
+            small.push_back(candidate(&env, i, NOW - 1));
+        }
+        let mut large = Vec::new(&env);
+        for i in 0..100u8 {
+            large.push_back(candidate(&env, i, NOW - 1));
+        }
+
+        let batch = 10u32;
+        let small_result = collect_garbage(&env, &small, batch).unwrap();
+        let large_result = collect_garbage(&env, &large, batch).unwrap();
+
+        // Both batches process exactly `batch` candidates, so the reported
+        // work (and therefore the worst-case cost) is identical.
+        assert_eq!(small_result.collected, batch);
+        assert_eq!(large_result.collected, batch);
+        assert_eq!(small_result.entries_reclaimed, large_result.entries_reclaimed);
+        assert!(!small_result.has_more);
+        assert!(large_result.has_more);
+
+        // A batch larger than the population is clamped to the population.
+        let clamped = collect_garbage(&env, &small, MAX_BATCH_SIZE).unwrap();
+        assert_eq!(clamped.collected, small.len());
+        assert!(!clamped.has_more);
     }
 }

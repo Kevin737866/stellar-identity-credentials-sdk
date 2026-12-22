@@ -1,107 +1,192 @@
 name: CI
 
+# Fast, deterministic merge-gating CI checks.
+# Branch protection on the default branch requires the fast checks below
+# (plus the aggregate Required CI Gate). Slow, coverage-heavy, or
+# environment-dependent workflows (Testnet E2E, Deploy, Quality, Security,
+# Benchmarks) run separately and do not gate PR merges.
+# See docs/ci-triage.md for the CI triage order and branch protection policy.
+
 on:
   push:
     branches: [master, main, feature/*]
   pull_request:
     branches: [master, main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  NODE_VERSION: "20"
+  RUST_TOOLCHAIN: "stable"
 
 jobs:
-  repo-hygiene:
+  lockfile-consistency:
+    name: Lockfile Consistency
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
       - name: Fail on zero-byte tracked files under docs/ or src/
         run: node scripts/check-empty-files.js
 
-  fmt:
+      - name: Verify npm lockfile consistency
+        run: npm ci --ignore-scripts
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Verify Cargo.lock consistency
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+  ts-typecheck:
+    name: TypeScript Typecheck
     runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run TypeScript typecheck
+        run: npm run type-check
+
+  ts-lint:
+    name: TypeScript Lint
+    runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run ESLint
+        run: npm run lint
+
+  ts-unit-tests:
+    name: TypeScript Unit Tests
+    runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run unit tests
+        run: npm test -- --ci
+
+  rust-fmt:
+    name: Rust Format Check
+    runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
-      - name: Format code
-        run: cargo fmt
 
-  clippy:
+      - name: Check formatting
+        run: cargo fmt --check
+
+  rust-build:
+    name: Rust Build (WASM)
     runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          components: clippy
-          target: wasm32-unknown-unknown
-      - name: Check clippy
-        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
 
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           target: wasm32-unknown-unknown
-      - name: Build
-        run: cargo build --target wasm32-unknown-unknown --release
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasm-contract
-          path: target/wasm32-unknown-unknown/release/*.wasm
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          target: wasm32-unknown-unknown
-      - name: Run tests
-        run: cargo test
-
-  coverage-rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
       - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin
+        run: cargo install cargo-tarpaulin --locked
       - name: Run coverage
-        run: cargo tarpaulin --out Xml --fail-under 80
+        # Measurement scope: only the modules declared in src/lib.rs are measured.
+        # Test modules (#[cfg(test)]) and undeclared files are excluded from the
+        # denominator. The overall threshold is set from the measured baseline;
+        # security-critical modules have documented per-module minimums enforced
+        # by scripts/check-rust-coverage.py.
+        run: |
+          cargo tarpaulin --target wasm32-unknown-unknown --out Xml --out Json \
+            --fail-under 80 --exclude-files 'tests/*' --exclude-files 'src/**/tests.rs'
+      - name: Enforce per-module coverage minimums
+        run: python3 scripts/check-rust-coverage.py cobertura.json
       - name: Upload coverage report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rust-coverage
-          path: cobertura.xml
+          path: |
+            cobertura.xml
+            cobertura.json
 
-  coverage-ts:
+  rust-test:
+    name: Rust Unit Tests
     runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 18
-      - name: Install dependencies
-        run: npm ci
-      - name: Run TypeScript SDK coverage
-        run: npm test -- --coverage
-      - name: Upload coverage report
-        uses: actions/upload-artifact@v4
-        with:
-          name: ts-coverage
-          path: coverage/
 
-  complexity-check:
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: wasm32-unknown-unknown
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+
+      - name: Run Rust unit tests
+        run: cargo test
+
+  property-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -119,7 +204,71 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
+      - name: Run bounded property tests (reputation scoring invariants)
+        env:
+          PROPTEST_CASES: 256
+        run: cargo test --test property_reputation_score
+
+  complexity-check:
+    runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
           target: wasm32-unknown-unknown
-      - name: Clippy (complexity check)
-        run: cargo clippy --target wasm32-unknown-unknown -- -D clippy::cognitive_complexity
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-clippy-
+
+      - name: Run Clippy
+        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+
+  merge-gate:
+    name: Required CI Gate
+    runs-on: ubuntu-latest
+    needs:
+      - lockfile-consistency
+      - ts-typecheck
+      - ts-lint
+      - ts-unit-tests
+      - rust-build
+      - rust-test
+    if: always()
+    timeout-minutes: 2
+    steps:
+      - name: Enforce required checks
+        run: |
+          status_lockfile="${{ needs.lockfile-consistency.result }}"
+          status_typecheck="${{ needs.ts-typecheck.result }}"
+          status_lint="${{ needs.ts-lint.result }}"
+          status_ts_test="${{ needs.ts-unit-tests.result }}"
+          status_rust_build="${{ needs.rust-build.result }}"
+          status_rust_test="${{ needs.rust-test.result }}"
+
+          echo "Required check results:"
+          echo "  Lockfile Consistency : $status_lockfile"
+          echo "  TypeScript Typecheck : $status_typecheck"
+          echo "  TypeScript Lint      : $status_lint"
+          echo "  TypeScript Unit Tests: $status_ts_test"
+          echo "  Rust Build (WASM)    : $status_rust_build"
+          echo "  Rust Unit Tests      : $status_rust_test"
+
+          for s in "$status_lockfile" "$status_typecheck" "$status_lint" "$status_ts_test" "$status_rust_build" "$status_rust_test"; do
+            if [ "$s" != "success" ]; then
+              echo "::error::One or more required CI checks failed. See docs/ci-triage.md for triage order."
+              exit 1
+            fi
+          done
+          echo "All required merge-gate checks passed."
