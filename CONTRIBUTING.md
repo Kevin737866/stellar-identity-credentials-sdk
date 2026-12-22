@@ -25,7 +25,25 @@ Thank you for your interest in contributing to the Stellar Identity and Verifiab
 ## Local Development Setup
 
 ```bash
+# 1. Clone the repository
+git clone https://github.com/Kevin737866/stellar-identity-credentials-sdk.git
+cd stellar-identity-credentials-sdk
 
+# 2. Install Rust dependencies
+cargo build
+
+# 3. Install Node.js dependencies
+npm install
+cd ui && npm install && cd ..
+
+# 4. Build contracts
+cargo build --target wasm32-unknown-unknown --release
+
+# 5. Build SDK
+npm run build
+
+# 6. Build UI components
+cd ui && npm run build && cd ..
 ```
 
 ## Available Scripts
@@ -53,6 +71,11 @@ Thank you for your interest in contributing to the Stellar Identity and Verifiab
 |--------|-------------|
 | `npm run build` | Compile Circom circuits |
 | `npm test` | Run circuit tests |
+
+> **Note:** Every `npm run <script>` command quoted in this guide and in the
+> README must resolve to a script defined in the relevant `package.json`.
+> A documentation check enforces this in CI; if you add a documented command,
+> add the matching script in the same pull request.
 
 ## Coding Standards and Conventions
 
@@ -93,7 +116,9 @@ Thank you for your interest in contributing to the Stellar Identity and Verifiab
 
 ### Commit Message Format
 ```
+feat|fix|docs|test|refactor|chore: <description>
 
+- Detailed bullet points for complex changes
 ```
 
 ### Pull Request Checklist

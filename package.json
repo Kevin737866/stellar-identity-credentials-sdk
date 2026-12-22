@@ -45,8 +45,9 @@
     "build:contracts": "cargo build --lib --target wasm32-unknown-unknown --release",
     "build:sdk": "tsup",
     "build:ui": "npm --prefix ui run build",
-    "test:integration": "jest --testPathPattern=integration --testPathIgnorePatterns= --passWithNoTests",
+    "test:integration": "SDK_INTEGRATION=1 jest --testPathPattern=integration --testPathIgnorePatterns= --passWithNoTests",
     "test:examples": "tsc --noEmit --skipLibCheck --esModuleInterop --module commonjs --target ES2020 examples/*.ts",
+    "test:coverage": "jest --coverage",
     "format": "prettier --write \"sdk/src/**/*.ts\" \"examples/**/*.ts\" \"docs/**/*.md\"",
     "type-check": "tsc --noEmit",
     "prepare": "npm run build"

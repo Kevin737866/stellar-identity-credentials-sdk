@@ -32,7 +32,7 @@ import {
   ProofOptions,
   NationalityProofInputs,
 } from './types';
-import { StellarIdentityError, mapContractError } from './errors';
+import { StellarIdentityError, ErrorCode, mapContractError } from './errors';
 
 /**
  * Client for generating and verifying zero-knowledge proofs on Stellar.
@@ -1267,7 +1267,7 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!credentialHash || credentialHash.length === 0) {
-      throw new StellarIdentityError('credentialHash is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('credentialHash is required', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1303,10 +1303,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!nationalityCommitment || nationalityCommitment.length === 0) {
-      throw new StellarIdentityError('nationalityCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('nationalityCommitment is required', ErrorCode.InvalidInput);
     }
     if (!Array.isArray(allowedCountries) || allowedCountries.length === 0) {
-      throw new StellarIdentityError('allowedCountries must be a non-empty array', 'INVALID_INPUT');
+      throw new StellarIdentityError('allowedCountries must be a non-empty array', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1315,7 +1315,7 @@ export class ZKProofsClient {
         publicInputs: [nationalityCommitment, JSON.stringify(allowedCountries)],
         proofBytes,
         nullifier: this.generateNullifier(`nationality_${nationalityCommitment}`, circuitId, 'manual'),
-        revealedAttributes: options?.revealedAttributeAttribute ?? ['nationality_commitment'],
+        revealedAttributes: options?.revealedAttributes ?? ['nationality_commitment'],
         expiresAt: options?.expiration,
         metadata: { type: 'nationality_verification', countries: allowedCountries.join(','), ...options?.metadata },
       },
@@ -1336,10 +1336,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!ageCommitment || ageCommitment.length === 0) {
-      throw new StellarIdentityError('ageCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('ageCommitment is required', ErrorCode.InvalidInput);
     }
     if (typeof minAge !== 'number' || minAge < 0 || minAge > 150) {
-      throw new StellarIdentityError('minAge must be a number between 0 and 150', 'INVALID_INPUT');
+      throw new StellarIdentityError('minAge must be a number between 0 and 150', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,
@@ -1369,10 +1369,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!incomeCommitment || incomeCommitment.length === 0) {
-      throw new StellarIdentityError('incomeCommitment is required', 'INVALID_INPUT');
+      throw new StellarIdentityError('incomeCommitment is required', ErrorCode.InvalidInput);
     }
     if (typeof minIncome !== 'number' || minIncome < 0) {
-      throw new StellarIdentityError('minIncome must be a non-negative number', 'INVALID_INPUT');
+      throw new StellarIdentityError('minIncome must be a non-negative number', ErrorCode.InvalidInput);
     }
     return this.submitProof(
       submitterKeypair,

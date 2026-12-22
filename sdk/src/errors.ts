@@ -384,6 +384,22 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   [ErrorCode.CircuitOpen]:              { errorClass: 'network',     retryable: true,  retryDelayMs: 5_000 },
 };
 
+// ── Error code validation ─────────────────────────────────────────────────────
+
+/**
+ * Runtime guard: `true` only when `value` is a numeric member of
+ * {@link ErrorCode} that has classification metadata and a recovery hint.
+ * Used by the {@link StellarIdentityError} constructor to reject free text or
+ * unknown numbers passed in the code slot.
+ */
+export function isKnownErrorCode(value: unknown): value is ErrorCode {
+  return (
+    typeof value === 'number' &&
+    Object.prototype.hasOwnProperty.call(ERROR_META, value) &&
+    Object.prototype.hasOwnProperty.call(RECOVERY_HINTS, value)
+  );
+}
+
 // ── Base error class ──────────────────────────────────────────────────────────
 
 /**
@@ -409,15 +425,37 @@ export class StellarIdentityError extends Error {
   /** Unix timestamp (ms) when the error was created. */
   public readonly timestamp: number;
 
+  /**
+   * Construct a typed SDK error.
+   *
+   * Constructor contract:
+   * - `code` MUST be a member of {@link ErrorCode}. It is the only field used
+   *   for classification (`errorClass`, `retryable`, `recovery`). Passing a
+   *   free-text string (or any value that is not a known enum member) throws a
+   *   `TypeError` at runtime so a bad cast cannot silently produce an
+   *   unmappable error.
+   * - `message` is the human-readable description. When omitted, the first
+   *   sentence of the code's recovery hint is used.
+   * - `details` carries structured debugging context.
+   *
+   * Prefer the convenience builders (`missingField`, `fieldTooLong`,
+   * `invalidAddress`, `invalidDID`) for validation failures.
+   */
   constructor(
     code: ErrorCode,
     message?: string,
     details?: Record<string, unknown>,
   ) {
-    const meta = ERROR_META[code] ?? { errorClass: 'unknown' as ErrorClass, retryable: false };
-    const hint = RECOVERY_HINTS[code] ?? 'Check the error code documentation for guidance.';
-    const defaultMsg = RECOVERY_HINTS[code]
-      ? RECOVERY_HINTS[code].split('.')[0]   // first sentence as default message
+    if (!isKnownErrorCode(code)) {
+      throw new TypeError(
+        `StellarIdentityError requires a valid ErrorCode enum member, received: ${String(code)}`,
+      );
+    }
+
+    const meta = ERROR_META[code];
+    const hint = RECOVERY_HINTS[code];
+    const defaultMsg = hint
+      ? hint.split('.')[0]   // first sentence as default message
       : `SDK error ${code}`;
 
     super(message ?? defaultMsg);
@@ -611,7 +649,7 @@ export function fromJSON(value: unknown): StellarIdentityError {
   }
 
   const record = value as Partial<SerializedStellarError> & Record<string, unknown>;
-  const code = typeof record.code === 'number' ? (record.code as ErrorCode) : ErrorCode.CONTRACT_ERROR;
+  const code = isKnownErrorCode(record.code) ? record.code : ErrorCode.CONTRACT_ERROR;
   const message = typeof record.message === 'string' ? record.message : undefined;
   const details =
     typeof record.details === 'object' && record.details !== null
@@ -996,5 +1034,14 @@ export function invalidDID(did: string): ValidationError {
     ErrorCode.ValidationInvalidDID,
     `Invalid DID: "${did}". Expected format "did:stellar:<G...address>".`,
     { did },
+  );
+}
+
+/** Build a ValidationError for a field whose value fails a type/range check. */
+export function invalidField(fieldName: string, reason: string): ValidationError {
+  return new ValidationError(
+    ErrorCode.ValidationMissingField,
+    `Invalid value for field "${fieldName}": ${reason}`,
+    { fieldName, reason },
   );
 }

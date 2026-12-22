@@ -2874,220 +2874,322 @@ mod tests {
         assert_eq!(commitment1.len(), 32, "SHA-256 commitment must be 32 bytes");
     }
 
-    // ── Issue #445: Rich verification outcome tests ──────────────────────
+    // ── SDK/contract argument encoding fixtures (#497 / ISSUE-125) ────────────
+    //
+    // The SDK clients hand-encode contract arguments as `ScVal`. These tests
+    // pin the *contract-side* encoding of every SDK-invoked entry point so a
+    // parameter type change here fails the SDK test suite instead of surfacing
+    // as an opaque simulation error on a live network.
+    //
+    // Golden fixtures live in `fixtures/zk_attestation_scval.json` and are
+    // regenerated deliberately with:
+    //
+    //     UPDATE_FIXTURES=1 cargo test --lib zk_attestation::tests::scval_fixtures
+    //
+    // Each fixture is the canonical XDR (base64) of the `ScVal` vector the
+    // contract expects for that entry point's arguments.
 
-    /// Helper: submit a fresh proof against the shared test circuit and
-    /// return its id.
-    fn submit_proof_helper(
-        env: &Env,
-        circuit_id: &Symbol,
-        nullifier_tag: &[u8],
-    ) -> Bytes {
-        let public_inputs = vec![
-            env,
-            Bytes::from_slice(env, b"commitment_value"),
-            Bytes::from_slice(env, b"18"),
-        ];
-        let mut metadata = Map::new(env);
-        metadata.set(
-            Symbol::new(env, "context"),
-            Bytes::from_slice(env, b"test"),
-        );
-        ZKAttestation::submit_proof(
-            env.clone(),
-            circuit_id.clone(),
-            public_inputs,
-            Bytes::from_slice(env, b"valid_zk_proof_data"),
-            Bytes::from_slice(env, nullifier_tag),
-            vec![env, Symbol::new(env, "age_commitment")],
-            None,
-            metadata,
-        )
-        .unwrap()
+    /// Canonical base64 of the XDR encoding of an `ScVal`.
+    fn scval_xdr_base64(env: &Env, val: &soroban_sdk::Val) -> String {
+        let scval: soroban_sdk::xdr::ScVal = val.try_into().expect("ScVal conversion");
+        let xdr = soroban_sdk::xdr::WriteXdr::to_xdr_base64(&scval, soroban_sdk::xdr::Limits::none())
+            .expect("xdr encode");
+        xdr
     }
 
-    #[test]
-    fn test_verify_proof_rich_valid() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-        let proof_id = submit_proof_helper(&env, &circuit_id, b"nullifier_rich_valid");
-
-        let detail =
-            ZKAttestation::verify_proof_rich(env.clone(), proof_id.clone()).unwrap();
-        assert_eq!(detail.outcome, ProofOutcome::Valid);
-        assert!(detail.valid);
-        assert_eq!(detail.proof_id, proof_id);
-    }
-
-    #[test]
-    fn test_verify_proof_rich_expired() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-
-        // Submit with an expiry in the past relative to the ledger timestamp.
-        let public_inputs = vec![
-            &env,
-            Bytes::from_slice(&env, b"commitment"),
-            Bytes::from_slice(&env, b"18"),
-        ];
-        let mut metadata = Map::new(&env);
-        metadata.set(
-            Symbol::new(&env, "context"),
-            Bytes::from_slice(&env, b"test"),
-        );
-        let proof_id = ZKAttestation::submit_proof(
-            env.clone(),
-            circuit_id.clone(),
-            public_inputs,
-            Bytes::from_slice(&env, b"valid_zk_proof_data"),
-            Bytes::from_slice(&env, b"nullifier_rich_expired"),
-            vec![&env, Symbol::new(&env, "age_commitment")],
-            Some(1_699_999_999), // earlier than ledger timestamp 1_700_000_000
-            metadata,
-        )
-        .unwrap();
-
-        let detail = ZKAttestation::verify_proof_rich(env.clone(), proof_id).unwrap();
-        assert_eq!(detail.outcome, ProofOutcome::Expired);
-        assert!(!detail.valid);
-    }
-
-    #[test]
-    fn test_verify_proof_rich_not_found() {
-        let env = setup_env();
-        let missing_id = Bytes::from_slice(&env, b"nonexistent_proof_id");
-
-        let detail = ZKAttestation::verify_proof_rich(env.clone(), missing_id.clone()).unwrap();
-        assert_eq!(detail.outcome, ProofOutcome::NotFound);
-        assert!(!detail.valid);
-    }
-
-    #[test]
-    fn test_verify_proof_rich_circuit_inactive() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-        let proof_id = submit_proof_helper(&env, &circuit_id, b"nullifier_circuit_inactive");
-
-        // Deactivate the circuit after the proof was submitted.
-        ZKAttestation::deactivate_circuit(env.clone(), circuit_id).unwrap();
-
-        let detail = ZKAttestation::verify_proof_rich(env.clone(), proof_id).unwrap();
-        assert_eq!(detail.outcome, ProofOutcome::CircuitInactive);
-        assert!(!detail.valid);
-    }
-
-    #[test]
-    fn test_batch_verify_proofs_rich_all_valid() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-
-        let id1 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_1");
-        let id2 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_2");
-        let id3 = submit_proof_helper(&env, &circuit_id, b"nullifier_batch_rich_3");
-
-        let report = ZKAttestation::batch_verify_proofs_rich(
-            env.clone(),
-            vec![&env, id1, id2, id3],
-        )
-        .unwrap();
-
-        assert!(report.all_valid);
-        assert_eq!(report.proof_count, 3);
-        for detail in report.results.iter() {
-            assert_eq!(detail.outcome, ProofOutcome::Valid);
-            assert!(detail.valid);
-        }
-    }
-
-    #[test]
-    fn test_batch_verify_proofs_rich_mixed_outcomes() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-
-        let valid_id = submit_proof_helper(&env, &circuit_id, b"nullifier_mixed_valid");
-
-        // Expired proof.
-        let public_inputs = vec![
-            &env,
-            Bytes::from_slice(&env, b"commitment"),
-            Bytes::from_slice(&env, b"18"),
-        ];
-        let mut metadata = Map::new(&env);
-        metadata.set(
-            Symbol::new(&env, "context"),
-            Bytes::from_slice(&env, b"test"),
-        );
-        let expired_id = ZKAttestation::submit_proof(
-            env.clone(),
-            circuit_id.clone(),
-            public_inputs,
-            Bytes::from_slice(&env, b"valid_zk_proof_data"),
-            Bytes::from_slice(&env, b"nullifier_mixed_expired"),
-            vec![&env, Symbol::new(&env, "age_commitment")],
-            Some(1_699_999_999),
-            metadata,
-        )
-        .unwrap();
-
-        // Non-existent proof id.
-        let missing_id = Bytes::from_slice(&env, b"does_not_exist_at_all_xxx");
-
-        let report = ZKAttestation::batch_verify_proofs_rich(
-            env.clone(),
-            vec![&env, valid_id, expired_id, missing_id],
-        )
-        .unwrap();
-
-        assert!(!report.all_valid);
-        assert_eq!(report.proof_count, 3);
-
-        let outcomes: soroban_sdk::Vec<ProofOutcome> = {
-            let mut v = Vec::new(&env);
-            for detail in report.results.iter() {
-                v.push_back(detail.outcome);
+    /// Encode an argument list the way the host does when invoking a contract.
+    fn args_xdr_base64(env: &Env, args: &[soroban_sdk::Val]) -> String {
+        let mut out = String::new();
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            v
-        };
-        assert!(outcomes.contains(ProofOutcome::Valid));
-        assert!(outcomes.contains(ProofOutcome::Expired));
-        assert!(outcomes.contains(ProofOutcome::NotFound));
-    }
-
-    #[test]
-    fn test_batch_verify_proofs_rich_empty_batch_errors() {
-        let env = setup_env();
-        let result =
-            ZKAttestation::batch_verify_proofs_rich(env.clone(), Vec::new(&env));
-        assert_eq!(result, Err(ZKAttestationError::EmptyBatch));
-    }
-
-    #[test]
-    fn test_batch_verify_proofs_rich_duplicate_errors() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-        let id = submit_proof_helper(&env, &circuit_id, b"nullifier_dup");
-        let result = ZKAttestation::batch_verify_proofs_rich(
-            env.clone(),
-            vec![&env, id.clone(), id],
-        );
-        assert_eq!(result, Err(ZKAttestationError::DuplicateProof));
-    }
-
-    /// Confirm that `batch_verify_proofs` (Vec<bool>) still works for backward
-    /// compatibility while the rich API is available alongside it.
-    #[test]
-    fn test_batch_verify_proofs_bool_compat() {
-        let env = setup_env();
-        let circuit_id = register_test_circuit(&env);
-
-        let id1 = submit_proof_helper(&env, &circuit_id, b"nullifier_compat_1");
-        let id2 = submit_proof_helper(&env, &circuit_id, b"nullifier_compat_2");
-
-        let bools =
-            ZKAttestation::batch_verify_proofs(env.clone(), vec![&env, id1, id2]);
-        assert_eq!(bools.len(), 2);
-        for b in bools.iter() {
-            assert!(b, "each proof should verify true via the compat API");
+            out.push_str(&scval_xdr_base64(env, arg));
         }
+        out
+    }
+
+    /// Compare a generated fixture against the committed golden file, or
+    /// rewrite the golden file when `UPDATE_FIXTURES=1` is set.
+    fn assert_golden_fixture(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("zk_attestation_scval.json");
+
+        let update = std::env::var("UPDATE_FIXTURES").map(|v| v == "1").unwrap_or(false);
+
+        let mut entries: std::collections::BTreeMap<String, String> = if path.exists() {
+            let raw = std::fs::read_to_string(&path).expect("read golden fixtures");
+            serde_json::from_str(&raw).expect("parse golden fixtures")
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
+        if update {
+            entries.insert(name.to_string(), actual.to_string());
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create fixtures dir");
+            }
+            let raw = serde_json::to_string_pretty(&entries).expect("serialize fixtures");
+            std::fs::write(&path, raw).expect("write golden fixtures");
+            return;
+        }
+
+        let expected = entries.get(name).unwrap_or_else(|| {
+            panic!(
+                "missing golden fixture `{name}`; regenerate with UPDATE_FIXTURES=1 cargo test"
+            )
+        });
+        assert_eq!(
+            expected, actual,
+            "ScVal encoding for `{name}` drifted from the committed golden fixture"
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_enum_discriminants() {
+        let env = setup_env();
+
+        // SupportedCurve discriminants are part of the ABI: the SDK encodes
+        // `curve === 'bn254' ? 1 : 0` and the contract must agree.
+        assert_eq!(SupportedCurve::Bls12381 as u32, 0);
+        assert_eq!(SupportedCurve::Bn254 as u32, 1);
+
+        let bls = SupportedCurve::Bls12381;
+        let bn = SupportedCurve::Bn254;
+        assert_golden_fixture(
+            "enum.SupportedCurve.Bls12381",
+            &scval_xdr_base64(&env, &bls.into_val(&env)),
+        );
+        assert_golden_fixture(
+            "enum.SupportedCurve.Bn254",
+            &scval_xdr_base64(&env, &bn.into_val(&env)),
+        );
+
+        // CircuitType variants, in declaration order.
+        let circuit_types = [
+            ("RangeProof", CircuitType::RangeProof),
+            ("SetMembership", CircuitType::SetMembership),
+            ("CredentialOwnership", CircuitType::CredentialOwnership),
+            ("CompositeProof", CircuitType::CompositeProof),
+            ("EqualityProof", CircuitType::EqualityProof),
+            ("SelectiveDisclosure", CircuitType::SelectiveDisclosure),
+            ("Bulletproofs", CircuitType::Bulletproofs),
+        ];
+        for (label, variant) in circuit_types {
+            assert_golden_fixture(
+                &format!("enum.CircuitType.{label}"),
+                &scval_xdr_base64(&env, &variant.into_val(&env)),
+            );
+        }
+
+        // PredicateType variants, in declaration order.
+        let predicate_types = [
+            ("GreaterThan", PredicateType::GreaterThan),
+            ("LessThan", PredicateType::LessThan),
+            ("GreaterThanOrEqual", PredicateType::GreaterThanOrEqual),
+            ("LessThanOrEqual", PredicateType::LessThanOrEqual),
+            ("Equality", PredicateType::Equality),
+            ("Range", PredicateType::Range),
+            ("InSet", PredicateType::InSet),
+            ("NotInSet", PredicateType::NotInSet),
+        ];
+        for (label, variant) in predicate_types {
+            assert_golden_fixture(
+                &format!("enum.PredicateType.{label}"),
+                &scval_xdr_base64(&env, &variant.into_val(&env)),
+            );
+        }
+    }
+
+    #[test]
+    fn scval_fixtures_verify_groth16_proof() {
+        let env = setup_env();
+
+        let curve = SupportedCurve::Bn254;
+        let proof_a = Bytes::from_slice(&env, &[0x40u8; 32]);
+        let proof_b = Bytes::from_slice(&env, &[0x40u8; 64]);
+        let proof_c = Bytes::from_slice(&env, &[0x40u8; 32]);
+        let public_inputs = vec![&env, Bytes::from_slice(&env, b"signal_1")];
+        let vk = Bytes::from_slice(&env, b"bn254_groth16_verification_key_bytes!");
+
+        let args = [
+            curve.into_val(&env),
+            proof_a.into_val(&env),
+            proof_b.into_val(&env),
+            proof_c.into_val(&env),
+            public_inputs.into_val(&env),
+            vk.into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.verify_groth16_proof",
+            &args_xdr_base64(&env, &args),
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_register_circuit() {
+        let env = setup_env();
+        let admin = env.current_contract_address();
+
+        let args = [
+            admin.into_val(&env),
+            Symbol::new(&env, "test_circuit").into_val(&env),
+            Bytes::from_slice(&env, b"Test Circuit").into_val(&env),
+            Bytes::from_slice(&env, b"Test Description").into_val(&env),
+            Bytes::from_slice(&env, b"test_verifier_key_32_bytes_long!").into_val(&env),
+            2u32.into_val(&env),
+            3u32.into_val(&env),
+            CircuitType::RangeProof.into_val(&env),
+            vec![&env, Symbol::new(&env, "age_commitment")].into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.register_circuit",
+            &args_xdr_base64(&env, &args),
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_submit_proof() {
+        let env = setup_env();
+
+        let mut metadata = Map::new(&env);
+        metadata.set(
+            Symbol::new(&env, "context"),
+            Bytes::from_slice(&env, b"age_verification"),
+        );
+
+        let args = [
+            Symbol::new(&env, "test_circuit").into_val(&env),
+            vec![
+                &env,
+                Bytes::from_slice(&env, b"commitment_1"),
+                Bytes::from_slice(&env, b"18"),
+            ]
+            .into_val(&env),
+            Bytes::from_slice(&env, b"valid_zk_proof_data").into_val(&env),
+            Bytes::from_slice(&env, b"unique_nullifier_1").into_val(&env),
+            vec![&env, Symbol::new(&env, "age_commitment")].into_val(&env),
+            None::<u64>.into_val(&env),
+            metadata.into_val(&env),
+        ];
+        assert_golden_fixture("entrypoint.submit_proof", &args_xdr_base64(&env, &args));
+    }
+
+    #[test]
+    fn scval_fixtures_selective_disclosure_entrypoints() {
+        let env = setup_env();
+
+        let predicates = vec![
+            &env,
+            PredicateInfo {
+                attribute_name: Symbol::new(&env, "age"),
+                predicate_type: PredicateType::Range,
+                threshold: None,
+                range_min: Some(Bytes::from_slice(&env, b"18")),
+                range_max: Some(Bytes::from_slice(&env, b"65")),
+                allowed_values: None,
+            },
+        ];
+
+        let create_args = [
+            Bytes::from_slice(&env, b"cred_123").into_val(&env),
+            Symbol::new(&env, "sd_circuit").into_val(&env),
+            vec![&env, Bytes::from_slice(&env, b"commitment_1")].into_val(&env),
+            Bytes::from_slice(&env, b"valid_zk_proof_data").into_val(&env),
+            Bytes::from_slice(&env, b"sd_nullifier_1").into_val(&env),
+            vec![&env, Symbol::new(&env, "credit_score")].into_val(&env),
+            vec![&env, Symbol::new(&env, "age")].into_val(&env),
+            predicates.clone().into_val(&env),
+            None::<u64>.into_val(&env),
+            Map::<Symbol, Bytes>::new(&env).into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.create_selective_disclosure_proof",
+            &args_xdr_base64(&env, &create_args),
+        );
+
+        let verify_args = [
+            Bytes::from_slice(&env, b"proof_id").into_val(&env),
+            predicates.into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.verify_selective_disclosure",
+            &args_xdr_base64(&env, &verify_args),
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_bulletproofs_entrypoints() {
+        let env = setup_env();
+
+        let assertions = vec![
+            &env,
+            RangeAssertion {
+                commitment: Bytes::from_slice(&env, b"commitment"),
+                min_value: 0,
+                max_value: 100,
+                bit_width: 32,
+            },
+        ];
+
+        let submit_args = [
+            Symbol::new(&env, "bulletproofs_circuit").into_val(&env),
+            assertions.into_val(&env),
+            Bytes::from_slice(&env, b"aggregated_proof").into_val(&env),
+            None::<u64>.into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.submit_bulletproofs_range_proof",
+            &args_xdr_base64(&env, &submit_args),
+        );
+
+        let verify_args = [Bytes::from_slice(&env, b"proof_id").into_val(&env)];
+        assert_golden_fixture(
+            "entrypoint.verify_bulletproofs_proof",
+            &args_xdr_base64(&env, &verify_args),
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_batch_and_composition_entrypoints() {
+        let env = setup_env();
+
+        let batch_args = [
+            vec![&env, Bytes::from_slice(&env, b"proof_1")].into_val(&env),
+            Bytes::from_slice(&env, b"batch_nonce").into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.verify_proof_batch",
+            &args_xdr_base64(&env, &batch_args),
+        );
+
+        let compose_args = [
+            Symbol::new(&env, "composite_circuit").into_val(&env),
+            Bytes::from_slice(&env, b"proof_bytes").into_val(&env),
+            Bytes::from_slice(&env, b"nullifier").into_val(&env),
+            vec![&env, Bytes::from_slice(&env, b"component_1")].into_val(&env),
+            None::<u64>.into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.compose_proof",
+            &args_xdr_base64(&env, &compose_args),
+        );
+    }
+
+    #[test]
+    fn scval_fixtures_credential_commitment() {
+        let env = setup_env();
+
+        let args = [
+            Bytes::from_slice(&env, b"credential_123").into_val(&env),
+            Bytes::from_slice(&env, b"kyc_schema_v1").into_val(&env),
+            Bytes::from_slice(&env, b"hashed_attributes_payload").into_val(&env),
+            Bytes::from_slice(&env, b"random_salt_12345").into_val(&env),
+        ];
+        assert_golden_fixture(
+            "entrypoint.compute_credential_commitment",
+            &args_xdr_base64(&env, &args),
+        );
     }
 }

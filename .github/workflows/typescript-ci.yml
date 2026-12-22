@@ -66,10 +66,13 @@ jobs:
         run: prettier --check 'sdk/src/**/*.ts' 'ui/src/**/*.{ts,tsx}'
 
       - name: Type check SDK
-        run: npx tsc --noEmit
+        run: npm run type-check
 
       - name: Type check UI
         run: cd ui && npx tsc --noEmit
+
+      - name: Check documented npm scripts exist
+        run: npm run docs:check-scripts
 
       - name: Bundle size analysis
         run: |

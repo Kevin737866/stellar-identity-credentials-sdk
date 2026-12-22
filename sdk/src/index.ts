@@ -185,8 +185,12 @@ export {
   healthCheck,
   comprehensiveHealthCheck,
   ConfigBuilder,
+  assertNetworkConfigured,
+  isNetworkConfigured,
+  getUnconfiguredNetworks,
+  DEPLOYMENT_MANIFESTS,
 } from './config';
-export type { HealthCheckResult } from './config';
+export type { HealthCheckResult, DeploymentManifest } from './config';
 export type {
   ScreeningStatus,
   ScreeningResult,
@@ -397,6 +401,7 @@ import {
   healthCheck,
   comprehensiveHealthCheck,
   DEFAULT_CONFIGS,
+  assertNetworkConfigured,
 } from './config';
 import type { HealthCheckResult } from './config';
 
@@ -408,10 +413,16 @@ import type { HealthCheckResult } from './config';
  *
  * @example
  * ```typescript
- * import { StellarIdentitySDK, DEFAULT_CONFIGS } from '@stellar-identity/sdk';
+ * import { StellarIdentitySDK, DEFAULT_CONFIGS, createCustomConfig } from '@stellar-identity/sdk';
  *
+ * // Deploying the contracts is a prerequisite: DEFAULT_CONFIGS.testnet is
+ * // populated from the published deployment manifest. Networks without a
+ * // manifest (mainnet, futurenet) throw an actionable ConfigurationError.
  * const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
  * const did = await sdk.did.createDID(keypair, options);
+ *
+ * // Or point the SDK at your own deployment:
+ * const custom = createCustomConfig('testnet', { contracts: { ... } });
  * ```
  * @category Client
  */
@@ -432,6 +443,10 @@ export class StellarIdentitySDK {
   constructor(config: StellarIdentityConfig, options?: { validate?: boolean }) {
     this.config = config;
     if (options?.validate !== false) {
+      // Fail fast with an actionable message when the caller passed one of the
+      // exported default configs for a network that has no published
+      // deployment manifest, instead of a cryptic validation error.
+      assertNetworkConfigured(config);
       validateConfig(config);
     }
     this.did = new DIDClient(config);
@@ -474,6 +489,7 @@ export class StellarIdentitySDK {
     }
 
     this.config = mergeConfig(base, overrides || {});
+    assertNetworkConfigured(this.config);
     validateConfig(this.config);
 
     // Re-initialize all clients with new config.
