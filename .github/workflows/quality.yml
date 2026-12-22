@@ -14,7 +14,7 @@ permissions:
 env:
   # Coverage thresholds (percent)
   COVERAGE_CONTRACTS: 80
-  COVERAGE_SDK: 80
+  COVERAGE_SDK: 90
   COVERAGE_UI: 75
   # Complexity / length limits
   MAX_COMPLEXITY: 15

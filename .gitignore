@@ -59,3 +59,20 @@ stellar-identity-config-*.json
 # PR description files (local workflow artifacts)
 pr-106.md
 pr-110.md
+
+# Build logs and local scripts
+fix_errors.py
+fix_errors_2.py
+cargo_check.log
+ci.log
+gh_run.log
+gas-benchmark-baseline.txt
+
+# npm pack output
+*.tgz
+
+# CLI dist (compiled from cli/index.ts)
+dist/cli/
+
+# Storybook
+ui/storybook-static/

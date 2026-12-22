@@ -15,11 +15,15 @@
     "./package.json": "./package.json"
   },
   "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "bin": {
-    "stellar-identity": "./cli/index.js"
+    "stellar-identity": "./dist/cli/index.js"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && npm run build:cli",
+    "build:cli": "tsc --project cli/tsconfig.json",
     "build:cjs": "tsup --format cjs",
     "build:esm": "tsup --format esm",
     "build:types": "tsc --emitDeclarationOnly --outDir dist",
@@ -69,7 +73,6 @@
   },
   "files": [
     "dist/**/*",
-    "cli/**/*",
     "docs/cli-guide.md",
     "README.md",
     "LICENSE"
