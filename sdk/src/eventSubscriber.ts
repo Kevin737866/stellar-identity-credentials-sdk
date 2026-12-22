@@ -251,6 +251,10 @@ export class EventSubscriber {
   private eventQueue = new Map<string, SDKEvent[]>();
   private batchTimers = new Map<string, ReturnType<typeof setInterval>>();
 
+  // ── Once timers (tracked for dispose/teardown) ───────────────────────────
+
+  private onceTimers = new Set<ReturnType<typeof setTimeout>>();
+
   // ── History & deduplication ───────────────────────────────────────────────
 
   private eventHistory: SDKEvent[] = [];
@@ -518,19 +522,28 @@ export class EventSubscriber {
   ): Promise<SDKEvent> {
     return new Promise<SDKEvent>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null;
-      let resolved = false;
+      let settled = false;
+
+      const cleanup = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          this.onceTimers.delete(timer);
+          timer = null;
+        }
+      };
 
       const id = this.subscribe(eventType, filter, event => {
-        if (resolved) return;
-        resolved = true;
-        if (timer !== null) clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         this.unsubscribe(id);
         resolve(event);
       });
 
       timer = setTimeout(() => {
-        if (resolved) return;
-        resolved = true;
+        if (settled) return;
+        settled = true;
+        cleanup();
         this.unsubscribe(id);
         reject(
           new Error(
@@ -538,6 +551,8 @@ export class EventSubscriber {
           ),
         );
       }, timeoutMs);
+
+      this.onceTimers.add(timer);
     });
   }
 
@@ -599,6 +614,24 @@ export class EventSubscriber {
     this.stopAllBatchTimers();
     this.stopPollingInternal();
     this.emit('disconnected', 'client requested disconnect');
+  }
+
+  /**
+   * Dispose the subscriber: cancel all subscriptions and timers so the
+   * process can exit cleanly. Safe to call multiple times.
+   */
+  dispose(): void {
+    // Clear pending once() timers to avoid late unhandled rejections.
+    for (const timer of this.onceTimers) {
+      clearTimeout(timer);
+    }
+    this.onceTimers.clear();
+
+    // Remove all subscriptions and their batch timers/queues.
+    this.unsubscribeAll();
+
+    // Disconnect transport (clears reconnect/heartbeat/polling timers).
+    this.disconnect();
   }
 
   /**
