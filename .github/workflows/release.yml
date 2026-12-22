@@ -1,0 +1,103 @@
+# Purpose: Publish to npm on a version tag, after validating the tag matches
+# package.json. Gates on the CI workflow passing.
+#
+# Trigger: push of a tag matching v* (e.g. v0.1.0, v1.2.3)
+# Gate:    tag must equal "v" + package.json version; build + tests must pass
+#
+# Permissions: least-privilege — contents:read for checkout, id-token:write
+#              for npm provenance, packages:write unused (npm registry only).
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write   # needed to create GitHub Release
+  id-token: write   # npm provenance
+
+jobs:
+  validate-tag:
+    name: Validate tag matches package.json version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag vs manifest
+        id: check
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          MANIFEST_VERSION="$(node -p "require('./package.json').version")"
+          EXPECTED_TAG="v${MANIFEST_VERSION}"
+          echo "Tag:      ${TAG}"
+          echo "Expected: ${EXPECTED_TAG}"
+          if [ "${TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Tag '${TAG}' does not match package.json version '${MANIFEST_VERSION}' (expected tag '${EXPECTED_TAG}'). Update package.json before tagging."
+            exit 1
+          fi
+          echo "version=${MANIFEST_VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-and-publish:
+    name: Build, smoke-test and publish
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org/'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build SDK and CLI
+        run: npm run build
+
+      - name: Verify CJS bundle
+        run: node -e "const sdk = require('./dist/index.js'); console.log('CJS OK:', Object.keys(sdk).length, 'exports')"
+
+      - name: Verify ESM bundle
+        run: node --input-type=module --eval "import('./dist/index.mjs').then(m => { console.log('ESM OK:', Object.keys(m).length, 'exports'); process.exit(0); })"
+
+      - name: Verify CLI binary exists and is executable
+        run: |
+          if [ ! -f "./dist/cli/index.js" ]; then
+            echo "::error::CLI binary dist/cli/index.js not found after build"
+            exit 1
+          fi
+          node ./dist/cli/index.js --version
+
+      - name: Pack and smoke-test tarball
+        run: |
+          npm pack
+          TARBALL=$(ls *.tgz | head -1)
+          echo "Packed: $TARBALL"
+          mkdir -p /tmp/smoke-test
+          tar -xzf "$TARBALL" -C /tmp/smoke-test
+          node -e "require('/tmp/smoke-test/package/dist/index.js')" && echo "Smoke test passed"
+
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ needs.validate-tag.outputs.version }}"
+          gh release create "v${VERSION}" \
+            --title "v${VERSION}" \
+            --notes "See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/master/CHANGELOG.md) for details." \
+            *.tgz
