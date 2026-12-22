@@ -1,10 +1,11 @@
 name: Testnet E2E Integration Tests
 
+# Non-gating workflow (slow / environment-dependent).
+# Runs on a daily schedule and manual dispatch only so live Stellar Testnet RPC
+# outages or missing secrets do not block PR merges or pollute default branch
+# required checks. See docs/ci-triage.md.
+
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
   workflow_dispatch:
   schedule:
     # Run daily at 02:00 UTC to catch network regression
