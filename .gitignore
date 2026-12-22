@@ -84,6 +84,8 @@ ui/storybook-static/
 # Test snapshots
 **/__snapshots__/
 *.snap
+testsnapshot
+**/testsnapshot/
 
 # Build artifacts
 dist/
