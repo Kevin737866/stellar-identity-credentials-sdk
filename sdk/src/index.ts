@@ -696,3 +696,9 @@ export type {
   AttributeProof,
   AnonymousPresentation,
 } from './anonymousCredentials';
+// Issue #445 — rich batch proof verification result types
+export type {
+  ProofOutcomeKind,
+  RichVerificationResult,
+  BatchProofVerificationResult,
+} from './types';
