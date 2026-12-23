@@ -49,6 +49,7 @@ impl CredentialSchemaRegistry {
             definition,
             created: now,
             updated: now,
+            authorized_issuers: None,
         };
 
         env.storage().persistent().set(&version_key, &schema);
@@ -101,6 +102,7 @@ impl CredentialSchemaRegistry {
             definition,
             created: last_schema.created,
             updated: now,
+            authorized_issuers: last_schema.authorized_issuers,
         };
 
         env.storage().persistent().set(&new_version_key, &schema);
