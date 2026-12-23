@@ -209,11 +209,10 @@ export class DIDResolver {
   async createDID(
     keypair: Keypair,
     options: CreateDIDOptions,
-    suffix?: string,
     txOpts?: TransactionOptions
   ): Promise<string> {
     const address = keypair.publicKey();
-    const did = suffix ? `${DID_STELLAR_PREFIX}${address}:${suffix}` : `${DID_STELLAR_PREFIX}${address}`;
+    const did = `${DID_STELLAR_PREFIX}${address}`;
 
     const account = await this.rpc.getAccount(address);
 
@@ -497,30 +496,23 @@ export class DIDResolver {
     }
   }
 
-  static addressToDID(address: string, suffix?: string): string {
-    const base = `${DID_STELLAR_PREFIX}${address}`;
-    return suffix ? `${base}:${suffix}` : base;
+  static addressToDID(address: string): string {
+    return `${DID_STELLAR_PREFIX}${address}`;
   }
 
   static didToAddress(did: string): string {
     if (!did.startsWith(DID_STELLAR_PREFIX)) throw new Error(`Not a did:stellar DID: ${did}`);
     const rest = did.slice(DID_STELLAR_PREFIX.length);
-    const idx = rest.indexOf(':');
-    return idx === -1 ? rest : rest.slice(0, idx);
-  }
-
-  static didSuffix(did: string): string | undefined {
-    if (!did.startsWith(DID_STELLAR_PREFIX)) return undefined;
-    const rest = did.slice(DID_STELLAR_PREFIX.length);
-    const idx = rest.indexOf(':');
-    return idx === -1 ? undefined : rest.slice(idx + 1);
+    if (!rest || rest.includes(':')) throw new Error(`Invalid canonical did:stellar DID: ${did}`);
+    return rest;
   }
 
   validateDIDFormat(did: string): string | null {
     if (!did || typeof did !== 'string') return 'DID must be a non-empty string';
     if (!did.startsWith(DID_STELLAR_PREFIX)) return `DID must start with '${DID_STELLAR_PREFIX}'`;
-    const address = did.slice(DID_STELLAR_PREFIX.length).split(':')[0];
+    const address = did.slice(DID_STELLAR_PREFIX.length);
     if (!address) return 'DID is missing the Stellar account address';
+    if (address.includes(':')) return 'Network-qualified and suffixed DIDs are not part of the canonical did:stellar format';
     if (!this.isValidStellarAddress(address)) return `'${address}' is not a valid Stellar account address`;
     return null;
   }
