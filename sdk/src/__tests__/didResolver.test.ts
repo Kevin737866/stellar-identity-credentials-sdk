@@ -511,25 +511,26 @@ describe('DIDResolver - Static helpers', () => {
     expect(did).toBe(VALID_DID);
   });
 
-  it('addressToDID with suffix', () => {
-    const did = DIDResolver.addressToDID('GD5DJQDKEJXGYQTELBQJXG2QFQHZXJN5T2YGF4Y4A3K5Z2Q2B4F5', 'v1');
-    expect(did).toBe(`${VALID_DID}:v1`);
-  });
-
   it('didToAddress should extract address', () => {
     const address = DIDResolver.didToAddress(VALID_DID);
     expect(address).toBe('GD5DJQDKEJXGYQTELBQJXG2QFQHZXJN5T2YGF4Y4A3K5Z2Q2B4F5');
   });
 
-  it('didToAddress with suffix', () => {
-    const address = DIDResolver.didToAddress(`${VALID_DID}:v1`);
-    expect(address).toBe('GD5DJQDKEJXGYQTELBQJXG2QFQHZXJN5T2YGF4Y4A3K5Z2Q2B4F5');
+  it('didToAddress rejects a network-qualified or suffixed DID', () => {
+    expect(() => DIDResolver.didToAddress(`${VALID_DID}:v1`)).toThrow();
+    expect(() => DIDResolver.didToAddress(`did:stellar:testnet:${VALID_DID.slice(12)}`)).toThrow();
   });
 
   it('validateDIDFormat should accept valid DID', () => {
     const resolver = new DIDResolver(VALID_TESTNET_CONFIG);
     const error = resolver.validateDIDFormat(VALID_DID);
     expect(error).toBeNull();
+  });
+
+  it('validateDIDFormat should reject network-qualified and suffixed DIDs', () => {
+    const resolver = new DIDResolver(VALID_TESTNET_CONFIG);
+    expect(resolver.validateDIDFormat(`${VALID_DID}:v1`)).not.toBeNull();
+    expect(resolver.validateDIDFormat(`did:stellar:testnet:${VALID_DID.slice(12)}`)).not.toBeNull();
   });
 
   it('validateDIDFormat should reject non-did:stellar prefix', () => {

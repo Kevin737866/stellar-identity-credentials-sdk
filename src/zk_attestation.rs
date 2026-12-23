@@ -65,6 +65,19 @@ pub enum ZKAttestationError {
     DuplicateProof = 17,
     /// A composition violated its arity, depth or ordering invariants.
     InvalidComposition = 18,
+    /// An expiry is not future-dated or exceeds the shared timestamp horizon.
+    InvalidExpiry = 19,
+}
+
+fn validate_optional_expiry(
+    env: &Env,
+    expires_at: Option<u64>,
+) -> Result<(), ZKAttestationError> {
+    if let Some(timestamp) = expires_at {
+        crate::validation::require_future_within_horizon(env, timestamp)
+            .map_err(|_| ZKAttestationError::InvalidExpiry)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -402,6 +415,10 @@ impl ZKAttestationContract {
         expires_at: Option<u64>,
         metadata: Map<Symbol, Bytes>,
     ) -> Result<Bytes, ZKAttestationError> {
+        // `None` means no expiry; callers that set one must keep it within the
+        // shared ten-year timestamp horizon.
+        // Validate before checking proof state or consuming the nullifier.
+        validate_optional_expiry(&env, expires_at)?;
         let circuit: ZKCircuit = env
             .storage()
             .persistent()
@@ -832,6 +849,9 @@ impl ZKAttestationContract {
         expires_at: Option<u64>,
         metadata: Map<Symbol, Bytes>,
     ) -> Result<Bytes, ZKAttestationError> {
+        // `None` leaves the proof without an expiry; explicit timestamps use
+        // the same strict future and horizon validation as standard proofs.
+        validate_optional_expiry(&env, expires_at)?;
         let circuit: ZKCircuit = env
             .storage()
             .persistent()
@@ -1133,6 +1153,9 @@ impl ZKAttestationContract {
         aggregated_proof_bytes: Bytes,
         expires_at: Option<u64>,
     ) -> Result<Bytes, ZKAttestationError> {
+        // `None` leaves the proof without an expiry; explicit timestamps use
+        // the same strict future and horizon validation as standard proofs.
+        validate_optional_expiry(&env, expires_at)?;
         let circuit: ZKCircuit = env
             .storage()
             .persistent()
@@ -1312,6 +1335,7 @@ impl ZKAttestationContract {
         new_expires_at: u64,
     ) -> Result<(), ZKAttestationError> {
         caller.require_auth();
+        validate_optional_expiry(&env, Some(new_expires_at))?;
 
         let mut proof: ZKProof = env
             .storage()
@@ -1998,6 +2022,101 @@ mod tests {
         )
         .unwrap();
         circuit_id
+    }
+
+    #[test]
+    fn proof_expiries_are_validated_before_all_submission_paths() {
+        let env = setup_env();
+        let now = env.ledger().timestamp();
+        let circuit_id = Symbol::new(&env, "missing_circuit");
+        let nullifier = Bytes::from_slice(&env, b"expiry-test-nullifier");
+        let metadata = Map::new(&env);
+
+        for expiry in [
+            now - 1,
+            now,
+            now + 1,
+            now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS,
+            now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS + 1,
+            u64::MAX,
+        ] {
+            let expiry_arg = Some(expiry);
+            let expected = if expiry <= now
+                || expiry > now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS
+            {
+                ZKAttestationError::InvalidExpiry
+            } else {
+                // A one-second expiry is valid and execution proceeds to the
+                // missing-circuit check below.
+                ZKAttestationError::InvalidCircuit
+            };
+            assert_eq!(
+                ZKAttestation::submit_proof(
+                    env.clone(),
+                    circuit_id.clone(),
+                    Vec::new(&env),
+                    Bytes::new(&env),
+                    nullifier.clone(),
+                    Vec::new(&env),
+                    expiry_arg,
+                    metadata.clone(),
+                ),
+                Err(expected)
+            );
+            assert_eq!(
+                ZKAttestation::create_selective_disclosure_proof(
+                    env.clone(),
+                    Bytes::new(&env),
+                    circuit_id.clone(),
+                    Vec::new(&env),
+                    Bytes::new(&env),
+                    nullifier.clone(),
+                    Vec::new(&env),
+                    Vec::new(&env),
+                    Vec::new(&env),
+                    expiry_arg,
+                    metadata.clone(),
+                ),
+                Err(expected)
+            );
+            assert_eq!(
+                ZKAttestation::submit_bulletproofs_range_proof(
+                    env.clone(),
+                    circuit_id.clone(),
+                    Vec::new(&env),
+                    Bytes::new(&env),
+                    expiry_arg,
+                ),
+                Err(expected)
+            );
+            if expiry <= now || expiry == u64::MAX {
+                assert_eq!(
+                    ZKAttestation::renew_proof(
+                        env.clone(),
+                        env.current_contract_address(),
+                        Bytes::new(&env),
+                        expiry,
+                    ),
+                    Err(ZKAttestationError::InvalidExpiry)
+                );
+            }
+        }
+
+        assert_eq!(
+            validate_optional_expiry(
+                &env,
+                Some(now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS),
+            ),
+            Ok(())
+        );
+        assert_eq!(validate_optional_expiry(&env, None), Ok(()));
+        assert_eq!(
+            validate_optional_expiry(
+                &env,
+                Some(now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS + 1),
+            ),
+            Err(ZKAttestationError::InvalidExpiry)
+        );
     }
 
     // ── Issue #41: Event emission tests ─────────────────────────────────
