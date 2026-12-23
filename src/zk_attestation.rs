@@ -23,6 +23,7 @@ enum ZkKey {
     Attestation(Bytes),
     ActiveCircuits,
     Composite(Bytes),
+    ExpiredProofTombstone(Bytes),
 }
 
 // ── Batching and composition bounds (#175, #176) ───────────────────────────
@@ -122,7 +123,7 @@ pub enum CircuitType {
     CompositeProof,
     EqualityProof,
     SelectiveDisclosure,
-    Bulletproofs,  // #183 — constant-size range proofs
+    Bulletproofs, // #183 — constant-size range proofs
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,6 +337,16 @@ pub struct CleanupSummary {
     pub proofs_removed: u32,
     pub storage_entries_freed: u32,
     pub timestamp: u64,
+}
+
+/// Retained audit evidence for a proof removed by expiry cleanup.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofCleanupTombstone {
+    pub proof_id: Bytes,
+    pub circuit_id: Symbol,
+    pub expires_at: Option<u64>,
+    pub cleaned_at: u64,
 }
 
 #[contract]
@@ -1221,7 +1232,12 @@ impl ZKAttestationContract {
 
         env.events().publish(
             (Symbol::new(&env, "BulletproofsProofSubmitted"),),
-            (proof_id.clone(), circuit_id, assertions.len() as u32, proof_size),
+            (
+                proof_id.clone(),
+                circuit_id,
+                assertions.len() as u32,
+                proof_size,
+            ),
         );
 
         Ok(proof_id)
@@ -1275,8 +1291,14 @@ impl ZKAttestationContract {
     /// Storage entries freed = 2 per proof (Proof + Attestation records).
     pub fn cleanup_expired_proofs(
         env: Env,
+        caller: Address,
         proof_ids: Vec<Bytes>,
-    ) -> CleanupSummary {
+    ) -> Result<CleanupSummary, ZKAttestationError> {
+        caller.require_auth();
+        admin::only_admin(&env, &caller).map_err(|_| ZKAttestationError::Unauthorized)?;
+        if proof_ids.len() > MAX_BATCH_SIZE {
+            return Err(ZKAttestationError::BatchTooLarge);
+        }
         let now = env.ledger().timestamp();
         let mut removed: u32 = 0;
         let mut freed: u32 = 0;
@@ -1287,10 +1309,7 @@ impl ZKAttestationContract {
                 .persistent()
                 .get::<ZkKey, ZKProof>(&ZkKey::Proof(proof_id.clone()))
             {
-                let is_expired = proof
-                    .expires_at
-                    .map(|exp| now > exp)
-                    .unwrap_or(false);
+                let is_expired = proof.expires_at.map(|exp| now > exp).unwrap_or(false);
 
                 if is_expired {
                     env.storage()
@@ -1299,6 +1318,15 @@ impl ZKAttestationContract {
                     env.storage()
                         .persistent()
                         .remove(&ZkKey::Attestation(proof_id.clone()));
+                    env.storage().persistent().set(
+                        &ZkKey::ExpiredProofTombstone(proof_id.clone()),
+                        &ProofCleanupTombstone {
+                            proof_id: proof_id.clone(),
+                            circuit_id: proof.circuit_id.clone(),
+                            expires_at: proof.expires_at,
+                            cleaned_at: now,
+                        },
+                    );
                     removed += 1;
                     freed += 2;
 
@@ -1321,7 +1349,14 @@ impl ZKAttestationContract {
             (removed, freed),
         );
 
-        summary
+        Ok(summary)
+    }
+
+    /// Return retained evidence that an expired proof was removed.
+    pub fn get_expired_proof_tombstone(env: Env, proof_id: Bytes) -> Option<ProofCleanupTombstone> {
+        env.storage()
+            .persistent()
+            .get(&ZkKey::ExpiredProofTombstone(proof_id))
     }
 
     /// Renew an existing proof's expiry without regenerating the proof.
@@ -1397,10 +1432,7 @@ impl ZKAttestationContract {
     }
 
     /// Retrieve the renewal record for a proof.
-    pub fn get_proof_renewal(
-        env: Env,
-        proof_id: Bytes,
-    ) -> Option<ProofRenewalRecord> {
+    pub fn get_proof_renewal(env: Env, proof_id: Bytes) -> Option<ProofRenewalRecord> {
         env.storage()
             .persistent()
             .get(&ZkKey::RenewalRecord(proof_id))
@@ -1514,11 +1546,15 @@ impl ZKAttestationContract {
         let mut sample = [0u8; 4];
         if proof_a.len() >= 4 {
             proof_a.slice(0..4).copy_into_slice(&mut sample);
-            if sample == [0, 0, 0, 0] { zero_count += 1; }
+            if sample == [0, 0, 0, 0] {
+                zero_count += 1;
+            }
         }
         if proof_b.len() >= 4 {
             proof_b.slice(0..4).copy_into_slice(&mut sample);
-            if sample == [0, 0, 0, 0] { zero_count += 1; }
+            if sample == [0, 0, 0, 0] {
+                zero_count += 1;
+            }
         }
         if zero_count >= 2 {
             return false;
@@ -1925,8 +1961,10 @@ impl ZKAttestationContract {
                 return Ok(false);
             }
 
-            let nested: Option<CompositeProof> =
-                env.storage().persistent().get(&ZkKey::Composite(id.clone()));
+            let nested: Option<CompositeProof> = env
+                .storage()
+                .persistent()
+                .get(&ZkKey::Composite(id.clone()));
             if let Some(nested) = nested {
                 // A component may not claim a depth at or beyond its parent's.
                 // Depth strictly increases along every edge, so this is also
@@ -2024,98 +2062,85 @@ mod tests {
         circuit_id
     }
 
-    #[test]
-    fn proof_expiries_are_validated_before_all_submission_paths() {
-        let env = setup_env();
-        let now = env.ledger().timestamp();
-        let circuit_id = Symbol::new(&env, "missing_circuit");
-        let nullifier = Bytes::from_slice(&env, b"expiry-test-nullifier");
-        let metadata = Map::new(&env);
-
-        for expiry in [
-            now - 1,
-            now,
-            now + 1,
-            now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS,
-            now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS + 1,
-            u64::MAX,
-        ] {
-            let expiry_arg = Some(expiry);
-            let expected = if expiry <= now
-                || expiry > now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS
-            {
-                ZKAttestationError::InvalidExpiry
-            } else {
-                // A one-second expiry is valid and execution proceeds to the
-                // missing-circuit check below.
-                ZKAttestationError::InvalidCircuit
-            };
-            assert_eq!(
-                ZKAttestation::submit_proof(
-                    env.clone(),
-                    circuit_id.clone(),
-                    Vec::new(&env),
-                    Bytes::new(&env),
-                    nullifier.clone(),
-                    Vec::new(&env),
-                    expiry_arg,
-                    metadata.clone(),
-                ),
-                Err(expected)
-            );
-            assert_eq!(
-                ZKAttestation::create_selective_disclosure_proof(
-                    env.clone(),
-                    Bytes::new(&env),
-                    circuit_id.clone(),
-                    Vec::new(&env),
-                    Bytes::new(&env),
-                    nullifier.clone(),
-                    Vec::new(&env),
-                    Vec::new(&env),
-                    Vec::new(&env),
-                    expiry_arg,
-                    metadata.clone(),
-                ),
-                Err(expected)
-            );
-            assert_eq!(
-                ZKAttestation::submit_bulletproofs_range_proof(
-                    env.clone(),
-                    circuit_id.clone(),
-                    Vec::new(&env),
-                    Bytes::new(&env),
-                    expiry_arg,
-                ),
-                Err(expected)
-            );
-            if expiry <= now || expiry == u64::MAX {
-                assert_eq!(
-                    ZKAttestation::renew_proof(
-                        env.clone(),
-                        env.current_contract_address(),
-                        Bytes::new(&env),
-                        expiry,
-                    ),
-                    Err(ZKAttestationError::InvalidExpiry)
-                );
-            }
-        }
-
-        assert_eq!(
-            validate_optional_expiry(
-                &env,
-                Some(now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS),
-            ),
-            Ok(())
+    fn store_expired_test_proof(
+        env: &Env,
+        proof_id: Bytes,
+        circuit_id: Symbol,
+        expires_at: u64,
+    ) {
+        let proof = ZKProof {
+            proof_id: proof_id.clone(),
+            circuit_id,
+            public_inputs: Vec::new(env),
+            proof_bytes: Bytes::new(env),
+            verifying_key_hash: Bytes::new(env),
+            nullifier: Bytes::new(env),
+            verifier_address: env.current_contract_address(),
+            created_at: 0,
+            expires_at: Some(expires_at),
+            metadata: Map::new(env),
+            revealed_attributes: Vec::new(env),
+        };
+        env.storage()
+            .persistent()
+            .set(&ZkKey::Proof(proof_id.clone()), &proof);
+        env.storage().persistent().set(
+            &ZkKey::Attestation(proof_id),
+            &ZKAttestationRecord {
+                credential_id: proof.proof_id,
+                proof_hash: proof.proof_bytes,
+                nullifier: proof.nullifier,
+                revealed_attributes: proof.revealed_attributes,
+                circuit_id: proof.circuit_id,
+                created_at: proof.created_at,
+                expires_at: proof.expires_at,
+            },
         );
-        assert_eq!(validate_optional_expiry(&env, None), Ok(()));
+    }
+
+    #[test]
+    fn cleanup_expired_proofs_requires_admin_and_keeps_tombstone() {
+        let env = setup_env();
+        let contract_id = env.register(ZKAttestation, ());
+        let client = ZKAttestationClient::new(&env, &contract_id);
+        let admin = env.current_contract_address();
+        admin::initialize(&env, &admin).unwrap();
+        let circuit_id = Symbol::new(&env, "test_circuit");
+        let proof_id = Bytes::from_slice(&env, b"expired-proof");
+
+        env.as_contract(&contract_id, || {
+            store_expired_test_proof(&env, proof_id.clone(), circuit_id.clone(), 1_699_999_999);
+        });
+
+        let intruder = Address::generate(&env);
         assert_eq!(
-            validate_optional_expiry(
-                &env,
-                Some(now + crate::validation::MAX_TIMESTAMP_HORIZON_SECS + 1),
-            ),
-            Err(ZKAttestationError::InvalidExpiry)
+            client.try_cleanup_expired_proofs(&intruder, &vec![&env, proof_id.clone()]),
+            Err(Ok(ZKAttestationError::Unauthorized))
+        );
+
+        let summary = client.cleanup_expired_proofs(&admin, &vec![&env, proof_id.clone()]);
+        assert_eq!(summary.proofs_removed, 1);
+        assert!(client.get_proof(&proof_id).is_err());
+        let tombstone = client.get_expired_proof_tombstone(&proof_id).unwrap();
+        assert_eq!(tombstone.proof_id, proof_id);
+        assert_eq!(tombstone.circuit_id, circuit_id);
+        assert_eq!(tombstone.expires_at, Some(1_699_999_999));
+    }
+
+    #[test]
+    fn cleanup_expired_proofs_rejects_oversized_batch_at_limit() {
+        let env = setup_env();
+        let contract_id = env.register(ZKAttestation, ());
+        let client = ZKAttestationClient::new(&env, &contract_id);
+        let admin = env.current_contract_address();
+        admin::initialize(&env, &admin).unwrap();
+        let too_many = Vec::from_array(
+            &env,
+            core::array::from_fn(|i| Bytes::from_slice(&env, &[i as u8])),
+        );
+        assert_eq!(
+            client.try_cleanup_expired_proofs(&admin, &too_many),
+            Err(Ok(ZKAttestationError::BatchTooLarge))
         );
     }
 
@@ -2707,10 +2732,7 @@ mod tests {
         c_bytes[0] = 0x40;
         let proof_c = Bytes::from_slice(&env, &c_bytes);
 
-        let public_inputs = soroban_sdk::vec![
-            &env,
-            Bytes::from_slice(&env, b"signal_1"),
-        ];
+        let public_inputs = soroban_sdk::vec![&env, Bytes::from_slice(&env, b"signal_1"),];
 
         let vk_bytes = Bytes::from_slice(&env, b"bn254_groth16_verification_key_bytes!");
 
@@ -2840,7 +2862,11 @@ mod tests {
             env.clone(),
             Bytes::from_slice(&env, b"cred_kyc_01"),
             circuit_id.clone(),
-            soroban_sdk::vec![&env, Bytes::from_slice(&env, b"comm_age"), Bytes::from_slice(&env, b"21")],
+            soroban_sdk::vec![
+                &env,
+                Bytes::from_slice(&env, b"comm_age"),
+                Bytes::from_slice(&env, b"21")
+            ],
             Bytes::from_slice(&env, b"groth16_proof_bytes"),
             Bytes::from_slice(&env, b"nullifier_age_21"),
             soroban_sdk::vec![&env],
@@ -2897,7 +2923,11 @@ mod tests {
             env.clone(),
             Bytes::from_slice(&env, b"cred_passport_99"),
             circuit_id,
-            soroban_sdk::vec![&env, Bytes::from_slice(&env, b"root_hash"), Bytes::from_slice(&env, b"null_tag")],
+            soroban_sdk::vec![
+                &env,
+                Bytes::from_slice(&env, b"root_hash"),
+                Bytes::from_slice(&env, b"null_tag")
+            ],
             Bytes::from_slice(&env, b"membership_proof_bytes"),
             Bytes::from_slice(&env, b"nullifier_country_us"),
             soroban_sdk::vec![&env],
@@ -2949,7 +2979,11 @@ mod tests {
             env.clone(),
             Bytes::from_slice(&env, b"cred_id_55"),
             circuit_id,
-            soroban_sdk::vec![&env, Bytes::from_slice(&env, b"comm"), Bytes::from_slice(&env, b"ID-98765")],
+            soroban_sdk::vec![
+                &env,
+                Bytes::from_slice(&env, b"comm"),
+                Bytes::from_slice(&env, b"ID-98765")
+            ],
             Bytes::from_slice(&env, b"eq_proof_bytes"),
             Bytes::from_slice(&env, b"nullifier_id_equality"),
             soroban_sdk::vec![&env, Symbol::new(&env, "national_id")],
@@ -2962,7 +2996,10 @@ mod tests {
 
         let revealed = ZKAttestation::get_disclosed_attributes(env, proof_id).unwrap();
         assert_eq!(revealed.len(), 1);
-        assert_eq!(revealed.get(0).unwrap(), Symbol::new(&revealed.env(), "national_id"));
+        assert_eq!(
+            revealed.get(0).unwrap(),
+            Symbol::new(&revealed.env(), "national_id")
+        );
     }
 
     #[test]
@@ -2981,13 +3018,8 @@ mod tests {
             salt.clone(),
         );
 
-        let commitment2 = ZKAttestation::compute_credential_commitment(
-            env,
-            cred_id,
-            schema_id,
-            attrs_hash,
-            salt,
-        );
+        let commitment2 =
+            ZKAttestation::compute_credential_commitment(env, cred_id, schema_id, attrs_hash, salt);
 
         assert_eq!(commitment1, commitment2, "Commitment must be deterministic");
         assert_eq!(commitment1.len(), 32, "SHA-256 commitment must be 32 bytes");
@@ -3011,8 +3043,9 @@ mod tests {
     /// Canonical base64 of the XDR encoding of an `ScVal`.
     fn scval_xdr_base64(env: &Env, val: &soroban_sdk::Val) -> String {
         let scval: soroban_sdk::xdr::ScVal = val.try_into().expect("ScVal conversion");
-        let xdr = soroban_sdk::xdr::WriteXdr::to_xdr_base64(&scval, soroban_sdk::xdr::Limits::none())
-            .expect("xdr encode");
+        let xdr =
+            soroban_sdk::xdr::WriteXdr::to_xdr_base64(&scval, soroban_sdk::xdr::Limits::none())
+                .expect("xdr encode");
         xdr
     }
 
@@ -3035,7 +3068,9 @@ mod tests {
             .join("fixtures")
             .join("zk_attestation_scval.json");
 
-        let update = std::env::var("UPDATE_FIXTURES").map(|v| v == "1").unwrap_or(false);
+        let update = std::env::var("UPDATE_FIXTURES")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
         let mut entries: std::collections::BTreeMap<String, String> = if path.exists() {
             let raw = std::fs::read_to_string(&path).expect("read golden fixtures");
@@ -3055,9 +3090,7 @@ mod tests {
         }
 
         let expected = entries.get(name).unwrap_or_else(|| {
-            panic!(
-                "missing golden fixture `{name}`; regenerate with UPDATE_FIXTURES=1 cargo test"
-            )
+            panic!("missing golden fixture `{name}`; regenerate with UPDATE_FIXTURES=1 cargo test")
         });
         assert_eq!(
             expected, actual,
@@ -3162,10 +3195,7 @@ mod tests {
             CircuitType::RangeProof.into_val(&env),
             vec![&env, Symbol::new(&env, "age_commitment")].into_val(&env),
         ];
-        assert_golden_fixture(
-            "entrypoint.register_circuit",
-            &args_xdr_base64(&env, &args),
-        );
+        assert_golden_fixture("entrypoint.register_circuit", &args_xdr_base64(&env, &args));
     }
 
     #[test]

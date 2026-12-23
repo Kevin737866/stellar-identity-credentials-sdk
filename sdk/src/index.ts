@@ -199,6 +199,7 @@ export type {
   TravelRulePayload,
   AlertSubscription,
 } from './compliance';
+export { configureComplianceRules } from './compliance';
 
 export { RegulatoryReportingClient } from './regulatoryReporting';
 export type {
