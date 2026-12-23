@@ -441,20 +441,16 @@ export class DIDClient {
    * @param did - The DID string to validate.
    */
   validateDIDFormat(did: string): boolean {
-    if (!did.startsWith('did:stellar:')) return false;
-    const [potentialAddress] = did.substring(12).split(':');
-    return this.isValidStellarAddress(potentialAddress);
+    const prefix = 'did:stellar:';
+    if (!did.startsWith(prefix)) return false;
+    const address = did.slice(prefix.length);
+    return !address.includes(':') && this.isValidStellarAddress(address);
   }
 
-  /**
-   * Generate a `did:stellar:` DID from a Stellar address.
-   *
-   * @param address - A valid Stellar public key.
-   * @param suffix - Optional suffix appended as an additional DID path segment.
-   */
-  generateDID(address: string, suffix?: string): string {
+  /** Generate the canonical `did:stellar:<G-address>` identifier. */
+  generateDID(address: string): string {
     this.assertValidStellarAddress(address);
-    return suffix ? `did:stellar:${address}:${suffix}` : `did:stellar:${address}`;
+    return `did:stellar:${address}`;
   }
 
   /**

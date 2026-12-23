@@ -21,6 +21,9 @@ import {
   NETWORK_PRESETS,
   getNetworkPreset,
   isCanonicalNetwork,
+  isNetworkUnconfigured,
+  assertNetworkConfigured as assertCanonicalNetworkConfigured,
+  type StellarNetworkConfig,
   type StellarNetworkName,
 } from './networks';
 
@@ -98,6 +101,41 @@ export const UNCONFIGURED_NETWORKS: ReadonlyArray<StellarNetworkName> = [
   'mainnet',
   'futurenet',
 ];
+
+export interface DeploymentManifest {
+  network: StellarNetworkName;
+  contracts: Partial<StellarIdentityConfig['contracts']>;
+  deployedAt?: string;
+}
+
+/** Populated by release tooling when a verified deployment is published. */
+export const DEPLOYMENT_MANIFESTS: Readonly<Partial<Record<StellarNetworkName, DeploymentManifest>>> = {};
+
+function networkConfig(config: StellarIdentityConfig): StellarNetworkConfig {
+  const preset = isCanonicalNetwork(config.network) ? getNetworkPreset(config.network as StellarNetworkName) : undefined;
+  return {
+    name: config.network,
+    passphrase: config.networkPassphrase ?? preset?.passphrase ?? '',
+    rpcUrl: config.rpcUrl ?? preset?.rpcUrl ?? '',
+    horizonUrl: config.horizonUrl ?? preset?.horizonUrl ?? '',
+    protocolVersion: config.protocolVersion ?? preset?.protocolVersion ?? 0,
+    isCanonical: !!preset,
+    isProduction: config.network === 'mainnet',
+    isUnconfigured: UNCONFIGURED_NETWORKS.includes(config.network as StellarNetworkName),
+  };
+}
+
+export function isNetworkConfigured(config: StellarIdentityConfig): boolean {
+  return !isNetworkUnconfigured(networkConfig(config));
+}
+
+export function assertNetworkConfigured(config: StellarIdentityConfig): void {
+  assertCanonicalNetworkConfigured(networkConfig(config));
+}
+
+export function getUnconfiguredNetworks(): ReadonlyArray<StellarNetworkName> {
+  return UNCONFIGURED_NETWORKS;
+}
 
 /**
  * Pre-built configuration presets for Stellar networks.

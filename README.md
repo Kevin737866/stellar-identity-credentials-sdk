@@ -499,10 +499,12 @@ did:stellar:GD5DJQDKEJXGYQTELBQJXG2QFQHZXJN5T2YGF4Y4A3K5Z2Q2B4F5
 
 #### Resolution
 
-DID resolution can be performed through:
-1. On-chain contract calls
-2. Stellar TOML configuration
-3. HTTP endpoint (if configured)
+DIDs use the canonical format `did:stellar:<G-address>` with no network segment or extra path. The SDK resolves the DID against the configured Soroban `DIDRegistry` contract; the configured SDK network selects the registry. TOML and HTTP resolution are explicit optional enrichment/fallback modes and do not replace contract resolution by default.
+
+The NestJS Universal Resolver driver is not part of the published SDK and is not supported. DIDComm messaging is also not implemented; applications must choose and operate their own messaging transport.
+
+DID resolution defaults to the configured on-chain contract. TOML and HTTP
+resolution can be selected explicitly or enabled as a documented fallback.
 
 ## 📖 API Reference
 

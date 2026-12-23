@@ -169,6 +169,26 @@ jobs:
             cobertura.xml
             cobertura.json
 
+  wasm-contract-build:
+    name: WASM Contract Build
+    runs-on: ubuntu-latest
+    needs: [lockfile-consistency]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+      - name: Build WASM contracts
+        run: cargo build --target wasm32-unknown-unknown --release
+      - name: Upload WASM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-contracts
+          path: target/wasm32-unknown-unknown/release/*.wasm
+          if-no-files-found: error
+
   rust-test:
     name: Rust Unit Tests
     runs-on: ubuntu-latest
@@ -253,6 +273,7 @@ jobs:
       - ts-lint
       - ts-unit-tests
       - rust-build
+      - wasm-contract-build
       - rust-test
     if: always()
     timeout-minutes: 2
