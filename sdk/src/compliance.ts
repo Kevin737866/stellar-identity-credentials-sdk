@@ -26,6 +26,57 @@ import {
 import { StellarIdentityConfig, ComplianceRule, ComplianceRuleEnforcement, RuleEvaluationResult, ComplianceResult } from './types';
 import { StellarIdentityError, ComplianceError, ErrorCode } from './errors';
 
+let complianceConfig: StellarIdentityConfig | undefined;
+
+/** Configure the standalone jurisdiction-rule helpers with an SDK deployment. */
+export function configureComplianceRules(config: StellarIdentityConfig): void {
+  complianceConfig = config;
+}
+
+function encodeStr(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+
+function getComplianceDeployment(): { config: StellarIdentityConfig; contract: Contract } {
+  if (!complianceConfig) {
+    throw new StellarIdentityError(ErrorCode.ConfigMissingContract, 'Call configureComplianceRules(config) before using jurisdiction rule helpers.');
+  }
+  const id = complianceConfig.contracts.complianceFilter;
+  if (!id) throw new StellarIdentityError(ErrorCode.ConfigMissingContract, 'contracts.complianceFilter is required.');
+  return { config: complianceConfig, contract: new Contract(id) };
+}
+
+function compliancePassphrase(config: StellarIdentityConfig): string {
+  if (config.networkPassphrase) return config.networkPassphrase;
+  return config.network === 'mainnet' ? Networks.PUBLIC : config.network === 'futurenet' ? Networks.FUTURENET : Networks.TESTNET;
+}
+
+async function callContractMethod(method: string, args: xdr.ScVal[], signer: Keypair): Promise<void> {
+  const { config, contract } = getComplianceDeployment();
+  const rpc = new SorobanRpc.Server(config.rpcUrl || 'https://soroban-testnet.stellar.org');
+  const account = await rpc.getAccount(signer.publicKey());
+  const tx = new TransactionBuilder(account, { fee: '100', networkPassphrase: compliancePassphrase(config) })
+    .addOperation(contract.call(method, ...args)).setTimeout(30).build();
+  const prepared = await rpc.prepareTransaction(tx);
+  prepared.sign(signer);
+  const sent = await rpc.sendTransaction(prepared);
+  if (sent.status === 'ERROR') throw new StellarIdentityError(ErrorCode.ContractCallFailed, `${method} failed: ${JSON.stringify(sent.errorResult)}`);
+}
+
+async function simulateContractMethod(method: string, args: xdr.ScVal[]): Promise<xdr.ScVal> {
+  const { config, contract } = getComplianceDeployment();
+  const rpc = new SorobanRpc.Server(config.rpcUrl || 'https://soroban-testnet.stellar.org');
+  const source = config.keypair?.publicKey() ?? Keypair.random().publicKey();
+  const account = await rpc.getAccount(source);
+  const tx = new TransactionBuilder(account, { fee: '100', networkPassphrase: compliancePassphrase(config) })
+    .addOperation(contract.call(method, ...args)).setTimeout(30).build();
+  const result = await rpc.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(result)) throw new StellarIdentityError(ErrorCode.NetworkSimulationError, result.error);
+  const retval = (result as SorobanRpc.Api.SimulateTransactionSuccessResponse).result?.retval;
+  if (!retval) throw new StellarIdentityError(ErrorCode.ContractUnexpectedResult, `No return value from ${method}`);
+  return retval;
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------

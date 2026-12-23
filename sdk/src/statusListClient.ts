@@ -117,7 +117,11 @@ export class StatusListClient {
 
   constructor(config: StellarIdentityConfig, contractAddress: string) {
     this.config = config;
-    this.rpc = new SorobanRpc.Server(config.rpcUrl);
+    this.rpc = new SorobanRpc.Server(config.rpcUrl ?? (config.network === 'mainnet'
+      ? 'https://soroban-rpc.stellar.org'
+      : config.network === 'futurenet'
+        ? 'https://rpc-futurenet.stellar.org'
+        : 'https://soroban-testnet.stellar.org'));
     this.contract = new Contract(contractAddress);
     this.logger = Logger.get('status-list');
     this.networkPassphrase = config.networkPassphrase ?? Networks.TESTNET;
@@ -244,11 +248,11 @@ export class StatusListClient {
   }
 
   private async simulateRead(method: string, args: xdr.ScVal[]): Promise<xdr.ScVal> {
-    const source = this.config.publicKey;
+    const source = this.config.keypair?.publicKey();
     if (!source) {
       throw new StellarIdentityError(
-        ErrorCode.INVALID_CONFIG,
-        'publicKey is required for status list read operations',
+        ErrorCode.ConfigMissingKeypair,
+        'keypair is required for status list read operations',
       );
     }
 
