@@ -167,9 +167,9 @@ describe('DIDClient', () => {
       expect(did).toBe(VALID_DID);
     });
 
-    it('should generate DID with suffix', () => {
-      const did = client.generateDID(VALID_ADDRESS, 'v1');
-      expect(did).toBe(`${VALID_DID}:v1`);
+    it('rejects a network or path suffix as a non-canonical DID', () => {
+      expect(client.validateDIDFormat(`${VALID_DID}:testnet`)).toBe(false);
+      expect(client.validateDIDFormat(`did:stellar:testnet:${VALID_ADDRESS}`)).toBe(false);
     });
   });
 

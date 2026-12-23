@@ -111,7 +111,8 @@ impl DIDRegistry {
     ///
     /// # Security assumptions
     /// - Only the `controller` (authenticated via `require_auth`) may create their DID.
-    /// - `did_id` must start with `"did:stellar:"` and be ≤ 256 bytes.
+    /// - `did_id` must equal `"did:stellar:"` plus the controller's Stellar
+    ///   address, with no network or path suffix, and be ≤ 256 bytes.
     /// - Duplicate registrations are rejected with [`DIDRegistryError::AlreadyExists`].
     /// - Verification method IDs are capped at 128 bytes; service IDs/endpoints at 128/512 bytes.
     /// - Disabled while the contract is paused ([`DIDRegistryError::ContractPaused`]).
@@ -138,7 +139,7 @@ impl DIDRegistry {
         )
         .map_err(|_| DIDRegistryError::RateLimitExceeded)?;
 
-        if !Self::check_did_prefix(&env, &did_id) {
+        if !Self::did_matches_controller(&env, &did_id, &controller) {
             return Err(DIDRegistryError::InvalidFormat);
         }
         if did_id.len() > Self::MAX_DID_LENGTH {
@@ -619,21 +620,10 @@ impl DIDRegistry {
         Ok(())
     }
 
-    fn check_did_prefix(env: &Env, did: &Bytes) -> bool {
-        let prefix = Bytes::from_slice(env, b"did:stellar:");
-        let prefix_len = prefix.len();
-
-        if did.len() < prefix_len {
-            return false;
-        }
-
-        for i in 0..prefix_len {
-            if did.get(i) != prefix.get(i) {
-                return false;
-            }
-        }
-
-        true
+    fn did_matches_controller(env: &Env, did: &Bytes, controller: &Address) -> bool {
+        let mut expected = Bytes::from_slice(env, b"did:stellar:");
+        expected.append(&controller.to_string().to_bytes());
+        did == &expected
     }
 
     fn admin_key(env: &Env) -> Symbol {
@@ -1145,8 +1135,9 @@ mod tests {
     }
 
     fn make_did_bytes(env: &Env, addr: &Address) -> Bytes {
-        let s = alloc::format!("did:stellar:{}", "<bytes>");
-        Bytes::from_slice(env, s.as_bytes())
+        let mut did = Bytes::from_slice(env, b"did:stellar:");
+        did.append(&addr.to_string().to_bytes());
+        did
     }
 
     fn make_vm(env: &Env, id: &str, key: &[u8; 32]) -> VerificationMethod {
@@ -1278,6 +1269,33 @@ mod tests {
             Vec::new(&env),
         );
         assert_eq!(result.err().unwrap(), DIDRegistryError::InvalidFormat);
+    }
+
+    #[test]
+    fn test_create_did_rejects_network_qualified_and_foreign_address_formats() {
+        let env = setup_env();
+        env.mock_all_auths();
+        let controller = Address::generate(&env);
+        let mut network_qualified = make_did_bytes(&env, &controller);
+        network_qualified.append(&Bytes::from_slice(&env, b":testnet"));
+        let result = DIDRegistry::create_did(
+            env.clone(),
+            controller.clone(),
+            network_qualified,
+            Vec::new(&env),
+            Vec::new(&env),
+        );
+        assert_eq!(result, Err(DIDRegistryError::InvalidFormat));
+
+        let other_controller = Address::generate(&env);
+        let result = DIDRegistry::create_did(
+            env.clone(),
+            controller,
+            make_did_bytes(&env, &other_controller),
+            Vec::new(&env),
+            Vec::new(&env),
+        );
+        assert_eq!(result, Err(DIDRegistryError::InvalidFormat));
     }
 
     #[test]

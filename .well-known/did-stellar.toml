@@ -14,8 +14,9 @@
 
 VERSION = "1.0"
 
-# The did:stellar DID controlled by this domain.
-# Must match exactly the DID registered in the DIDRegistry contract.
+# Canonical DID format is did:stellar:<G-address>; the network is selected
+# separately below and must not be included as a DID path segment.
+# This DID must match the controller registered in the DIDRegistry contract.
 DID = "did:stellar:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 # Network on which the DID is anchored ("testnet" | "mainnet" | "futurenet")
@@ -50,12 +51,6 @@ serviceEndpoint = "https://identity-hub.example.com/v1.0/identifiers/did:stellar
 description     = "W3C Identity Hub for credential storage and retrieval"
 
 [[DID_SERVICES]]
-id              = "#did-comm"
-type            = "DIDCommMessaging"
-serviceEndpoint = "https://messaging.example.com/did-comm"
-description     = "DIDComm v2 messaging endpoint"
-
-[[DID_SERVICES]]
 id              = "#credential-status"
 type            = "CredentialStatusList2021"
 serviceEndpoint = "https://example.com/credentials/status/1"
@@ -72,18 +67,3 @@ description     = "W3C Credential Status List for revocation checks"
 [IPFS]
 GATEWAY  = "https://ipfs.io/ipfs/"
 PIN_NODE = "https://api.pinata.cloud/pinning/pinFileToIPFS"
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Universal Resolver Configuration
-#
-# Enables interoperability with https://uniresolver.io/ and other resolvers
-# that implement the W3C DID Resolution HTTP(S) Bindings specification.
-# ─────────────────────────────────────────────────────────────────────────────
-
-[UNIVERSAL_RESOLVER]
-# Endpoint that exposes the W3C DID Resolution HTTP API for this method
-ENDPOINT      = "https://resolver.example.com/1.0/identifiers/"
-# DID method prefix handled by this resolver driver
-DID_METHOD    = "stellar"
-# Driver specification version
-DRIVER_VERSION = "1.0.0"
