@@ -105,6 +105,7 @@ export enum ErrorCode {
   ConfigInvalidRpcUrl     = 6003,
   ConfigMissingKeypair    = 6004,
   ConfigInvalidPassphrase = 6005,
+  ConfigInvalidContract   = 6006,
 
   // ── Network errors (7xxx) ────────────────────────────────────────────────
   NetworkConnectionFailed   = 7001,
@@ -123,6 +124,7 @@ export enum ErrorCode {
   ValidationMissingField     = 8004,
   ValidationFieldTooLong     = 8005,
   ValidationInvalidProof     = 8006,
+  InvalidInput               = 8007,
 
   // ── Rate limit errors (9xxx) ─────────────────────────────────────────────
   RateLimitExceeded       = 9001,
@@ -224,6 +226,7 @@ export const RECOVERY_HINTS: Record<ErrorCode, string> = {
   [ErrorCode.ConfigInvalidRpcUrl]:     'The RPC URL is not a valid HTTPS URL. Use the canonical URLs from DEFAULT_CONFIGS or supply your own.',
   [ErrorCode.ConfigMissingKeypair]:    'This operation requires a keypair in the config. Pass config.keypair or provide it directly to the method call.',
   [ErrorCode.ConfigInvalidPassphrase]: 'The network passphrase does not match the configured network. Use getNetworkPassphrase() from the config module.',
+  [ErrorCode.ConfigInvalidContract]:   'The contract address is not a valid Soroban contract StrKey. Deploy the contract and copy the C... identifier from the deployment manifest.',
 
   // Network
   [ErrorCode.NetworkConnectionFailed]:  'Cannot reach the Soroban RPC endpoint. Check your internet connection and verify the rpcUrl in your config.',
@@ -242,6 +245,7 @@ export const RECOVERY_HINTS: Record<ErrorCode, string> = {
   [ErrorCode.ValidationMissingField]:     'A required field is missing. Check the method signature and supply all required parameters.',
   [ErrorCode.ValidationFieldTooLong]:     'A field value exceeds the maximum allowed length. Refer to the contract limits in the API reference.',
   [ErrorCode.ValidationInvalidProof]:     'The proof value is empty or malformed. Generate a valid proof using the appropriate method.',
+  [ErrorCode.InvalidInput]:               'One or more input fields are missing or invalid. Check the argument values and types before retrying.',
 
   // Rate limit
   [ErrorCode.RateLimitExceeded]:      'Request rate limit exceeded. Back off and retry after the reset window (typically 60 seconds).',
@@ -342,6 +346,7 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   [ErrorCode.ConfigInvalidRpcUrl]:     { errorClass: 'validation', retryable: false },
   [ErrorCode.ConfigMissingKeypair]:    { errorClass: 'validation', retryable: false },
   [ErrorCode.ConfigInvalidPassphrase]: { errorClass: 'validation', retryable: false },
+  [ErrorCode.ConfigInvalidContract]:   { errorClass: 'validation', retryable: false },
 
   // Network
   [ErrorCode.NetworkConnectionFailed]:  { errorClass: 'network', retryable: true,  retryDelayMs: 1_000 },
@@ -360,6 +365,7 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   [ErrorCode.ValidationMissingField]:      { errorClass: 'validation', retryable: false },
   [ErrorCode.ValidationFieldTooLong]:      { errorClass: 'validation', retryable: false },
   [ErrorCode.ValidationInvalidProof]:      { errorClass: 'validation', retryable: false },
+  [ErrorCode.InvalidInput]:                { errorClass: 'validation', retryable: false },
 
   // Rate limit
   [ErrorCode.RateLimitExceeded]:      { errorClass: 'ratelimit', retryable: true,  retryDelayMs: 60_000 },
@@ -767,6 +773,7 @@ const CONTRACT_CODE_MAP: Record<string, [ErrorCode, ErrorClassCtor]> = {
   'ComplianceFilterError:InvalidHash':        [ErrorCode.ComplianceInvalidHash,        ComplianceError],
   'ComplianceFilterError:OracleNotRegistered':[ErrorCode.ComplianceOracleNotRegistered,ComplianceError],
   'ComplianceFilterError:BatchTooLarge':      [ErrorCode.ComplianceBatchTooLarge,      ComplianceError],
+  'ComplianceFilterError:InvalidInput':       [ErrorCode.InvalidInput,                 ComplianceError],
 };
 
 // Patterns for parsing raw Soroban/Horizon error strings

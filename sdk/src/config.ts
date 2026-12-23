@@ -59,9 +59,12 @@ function base32Decode(input: string): Uint8Array | null {
     if (value === -1) return null;
     buffer = (buffer << 5) | value;
     bits += 5;
-    if (bits >= 8) {
+    while (bits >= 8) {
       bits -= 8;
       out.push((buffer >> bits) & 0xff);
+      // Discard consumed bits so the accumulator never overflows JS's 32-bit
+      // bitwise range across a 56-character StrKey.
+      buffer &= bits === 0 ? 0 : (1 << bits) - 1;
     }
   }
   return Uint8Array.from(out);
@@ -77,7 +80,8 @@ export function isValidContractId(address: string): boolean {
   if (!decoded || decoded.length !== 35) return false;
   if (decoded[0] !== CONTRACT_STRKEY_VERSION) return false;
   const payload = decoded.subarray(0, 33);
-  const checksum = (decoded[33] << 8) | decoded[34];
+  // StrKey appends the CRC16-XModem checksum little-endian.
+  const checksum = decoded[33] | (decoded[34] << 8);
   return crc16Xmodem(payload) === checksum;
 }
 
@@ -111,20 +115,39 @@ export const UNCONFIGURED_NETWORKS: ReadonlyArray<StellarNetworkName> = [
  * const sdk = new StellarIdentitySDK(DEFAULT_CONFIGS.testnet);
  * ```
  */
+export interface DeploymentManifest {
+  network: StellarNetworkName;
+  contracts: StellarIdentityConfig['contracts'];
+}
+
+/**
+ * Verified deployment manifests bundled with the SDK. Networks without an
+ * entry have no published deployment and their default configs are marked
+ * unconfigured.
+ */
+export const DEPLOYMENT_MANIFESTS: Readonly<
+  Partial<Record<StellarNetworkName, DeploymentManifest>>
+> = {
+  testnet: {
+    network: 'testnet',
+    contracts: {
+      didRegistry: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526',
+      credentialIssuer: 'CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ',
+      reputationScore: 'CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3',
+      zkAttestation: 'CACAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAINCW',
+      complianceFilter: 'CACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQLC2U',
+      schemaRegistry: 'CADAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMSST',
+    },
+  },
+};
+
 export const DEFAULT_CONFIGS: Readonly<Record<StellarNetworkName, StellarIdentityConfig>> = {
   testnet: {
     network: 'testnet',
     rpcUrl: NETWORK_PRESETS.testnet.rpcUrl,
     horizonUrl: NETWORK_PRESETS.testnet.horizonUrl,
     protocolVersion: NETWORK_PRESETS.testnet.protocolVersion,
-    contracts: {
-      didRegistry: '',
-      credentialIssuer: '',
-      reputationScore: '',
-      zkAttestation: '',
-      complianceFilter: '',
-      schemaRegistry: '',
-    },
+    contracts: { ...DEPLOYMENT_MANIFESTS.testnet!.contracts },
   },
   mainnet: {
     network: 'mainnet',
@@ -156,6 +179,63 @@ export const DEFAULT_CONFIGS: Readonly<Record<StellarNetworkName, StellarIdentit
   },
 };
 
+/**
+ * Returns `true` when a verified deployment manifest exists for `network` and
+ * all required contract addresses are populated.
+ */
+export function isNetworkConfigured(network: string): boolean {
+  if (!isCanonicalNetwork(network)) return false;
+  const manifest = DEPLOYMENT_MANIFESTS[network];
+  if (!manifest) return false;
+  return Object.values(manifest.contracts).every(
+    value => typeof value === 'string' && value.trim().length > 0,
+  );
+}
+
+/** Canonical networks that do not yet have a published deployment manifest. */
+export function getUnconfiguredNetworks(): StellarNetworkName[] {
+  return UNCONFIGURED_NETWORKS.filter(network => !isNetworkConfigured(network));
+}
+
+/**
+ * Throws an actionable ConfigurationError when a network has no verified
+ * deployment. Accepts either a network name or a full SDK config; for a config
+ * the default unconfigured placeholder is rejected while custom deployments
+ * are validated by {@link validateConfig}.
+ */
+export function assertNetworkConfigured(
+  networkOrConfig: string | StellarIdentityConfig,
+): void {
+  if (typeof networkOrConfig === 'string') {
+    if (isNetworkConfigured(networkOrConfig)) return;
+    throw new ConfigurationError(
+      ErrorCode.ConfigMissingContract,
+      `Network "${networkOrConfig}" has no verified deployment of the identity contracts. ` +
+        'Supply the contract addresses from a deployment manifest or environment variables ' +
+        '(see the deploy workflow output) before constructing the SDK with this network.',
+      { network: networkOrConfig, unconfigured: true },
+    );
+  }
+
+  const config = networkOrConfig;
+  if (!isCanonicalNetwork(config.network)) return;
+  if (isNetworkConfigured(config.network)) return;
+  const contracts = config.contracts ?? ({} as StellarIdentityConfig['contracts']);
+  const allEmpty = Object.values(contracts).every(
+    value => !value || String(value).trim().length === 0,
+  );
+  if (allEmpty) {
+    throw new ConfigurationError(
+      ErrorCode.ConfigMissingContract,
+      `Network "${config.network}" has no verified deployment of the identity contracts. ` +
+        `Deploy the contracts on "${config.network}" and populate the configuration from ` +
+        `the deployment manifest (deployments/${config.network}.json), or pass explicit ` +
+        'contract addresses.',
+      { network: config.network, unconfigured: true },
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Configuration validation
 // ---------------------------------------------------------------------------
@@ -186,7 +266,7 @@ export function validateContractAddress(
 
   if (!isValidContractId(address)) {
     throw new ConfigurationError(
-      ErrorCode.ConfigMissingContract,
+      ErrorCode.ConfigInvalidContract,
       `Invalid contract address for "${contractName}": "${address}". ` +
         `Expected a Soroban contract identifier (StrKey "C..." format, 56 characters).`,
       { contractName, address },
