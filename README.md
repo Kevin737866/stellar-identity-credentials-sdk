@@ -133,9 +133,16 @@ See [`docs/cli-guide.md`](docs/cli-guide.md) for the full command reference.
 
 ### Prerequisites
 
-- Node.js 18+ 
-- Rust 1.70+ (for contract development)
+- Node.js 18+
+- Rust **1.91.0** (for contract development) — pinned in `rust-toolchain.toml`
+  and used by every CI workflow. `rustup` installs the pinned toolchain
+  automatically when you run `cargo` from the repository root.
 - Stellar CLI (soroban-cli)
+
+The Rust dependency graph is locked by the committed `Cargo.lock`. In
+particular `ethnum` is locked at `1.5.2`, which compiles cleanly on the pinned
+1.91.0 toolchain; do not run `cargo update` without re-verifying
+`cargo test --locked` on that toolchain.
 
 ### Install the SDK
 
