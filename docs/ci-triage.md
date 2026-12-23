@@ -14,7 +14,7 @@ Only fast, deterministic checks in `.github/workflows/ci.yml` gate pull request 
 | `TypeScript Lint` | `ts-lint` | Stage 2 | ESLint across `sdk/src/**/*.ts` |
 | `TypeScript Typecheck` | `ts-typecheck` | Stage 3 | `tsc --noEmit` across the TypeScript SDK |
 | `Rust Build (WASM)` | `rust-build` | Stage 3 | `cargo build --target wasm32-unknown-unknown --release` |
-| `TypeScript Unit Tests` | `ts-unit-tests` | Stage 4 | `npm test -- --ci` (Jest unit test suite) |
+| `TypeScript Unit Tests` | `ts-unit-tests` | Stage 4 | `npm test -- --ci --coverage` (Jest unit tests + coverage threshold gate from `jest.config.js`) |
 | `Rust Unit Tests` | `rust-test` | Stage 4 | `cargo test` |
 | `Required CI Gate` | `merge-gate` | Aggregate | Fails if any of the required checks above did not succeed |
 

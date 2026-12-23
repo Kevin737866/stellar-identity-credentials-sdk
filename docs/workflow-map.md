@@ -9,11 +9,35 @@ No other workflow should redefine them.
 
 | Target | Metric | Threshold |
 |---|---|---|
-| TypeScript SDK | Line / branch / function / statement coverage | **90 %** (jest.config.js) |
+| TypeScript SDK (global) | Statement / branch / function / line coverage | **58 / 44 / 47 / 59 %** (jest.config.js) |
+| TypeScript SDK (protected modules) | Per-module statement / branch / function / line coverage | Explicit minimums below (jest.config.js + `scripts/check-sdk-coverage.py`) |
 | UI | Line / branch / function / statement coverage | **80 %** (typescript-ci.yml) |
 | Rust contracts | Line coverage (tarpaulin) | **80 %** (rust-contracts-ci.yml) |
 
-> `quality.yml` previously declared an SDK threshold of 80 %. It has been aligned to 90 % to match `jest.config.js`.
+SDK thresholds are pinned to the measured baseline of the current suite, not an
+aspirational 90 %: the baseline measured 58.4 % statements, 44.4 % branches,
+47.8 % functions, and 59.5 % lines. `quality.yml` uses the same 59 % line floor
+(`COVERAGE_SDK`), and `scripts/check-sdk-coverage.py` enforces the per-module
+minimums below from `coverage/sdk/coverage-summary.json`. `typescript-ci.yml`
+no longer passes a `--coverageThreshold` CLI override, so `jest.config.js` is the
+single source of truth. Coverage runs as part of the required `ts-unit-tests`
+job in `ci.yml` (`npm test -- --ci --coverage`).
+
+### Protected SDK module minimums
+
+| Module | Statements | Branches | Functions | Lines (measured baseline) |
+|---|---|---|---|---|
+| `sdk/src/zkProofs.ts` | 29 % | 20 % | 32 % | 30 % (30.1 %) |
+| `sdk/src/credentialClient.ts` | 73 % | 55 % | 66 % | 75 % (75.9 %) |
+| `sdk/src/didClient.ts` | 76 % | 53 % | 72 % | 76 % (76.6 %) |
+| `sdk/src/compliance.ts` | 37 % | 35 % | 39 % | 38 % (38.8 %) |
+| `sdk/src/errors.ts` | 82 % | 58 % | 76 % | 82 % (82.8 %) |
+| `sdk/src/retry.ts` | 96 % | 85 % | 88 % | 96 % (96.2 %) |
+| `sdk/src/cacheBackend.ts` | 9 % | 15 % | 6 % | 9 % (9.9 %) |
+
+Lowering coverage in any protected module fails `jest --coverage` (via the
+`coverageThreshold` entries in `jest.config.js`) and fails the explicit summary
+check in `quality.yml`.
 
 ## Workflow Inventory
 

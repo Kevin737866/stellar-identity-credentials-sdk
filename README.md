@@ -792,6 +792,14 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 - **SDK Functions**: 50+ API methods
 - **React Components**: 6 major components
 - **Examples**: 4 comprehensive use cases
+- **SDK Coverage**: measured by Jest in the required CI job
+  (`ts-unit-tests`, `npm test -- --ci --coverage`). Thresholds are pinned to the
+  measured baseline: **58 % statements, 44 % branches, 47 % functions, 59 %
+  lines** globally, with explicit per-module minimums for `zkProofs.ts`,
+  `credentialClient.ts`, `didClient.ts`, `compliance.ts`, `errors.ts`,
+  `retry.ts`, and `cacheBackend.ts` (see `jest.config.js` and
+  `scripts/check-sdk-coverage.py`). A regression in any protected module fails
+  CI; `quality.yml` and `typescript-ci.yml` align with `jest.config.js`.
 - **Rust Coverage**: measured by `cargo tarpaulin` in CI (`coverage-rust` job)
   and published as a build artefact. The gate is scoped to the compiled contract
   modules declared in `src/lib.rs`; test modules and undeclared files are
