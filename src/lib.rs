@@ -158,6 +158,12 @@ pub struct CredentialSchema {
     pub definition: Bytes,
     pub created: u64,
     pub updated: u64,
+    /// Schema-level issuer allowlist.
+    ///
+    /// `None` is wildcard authorization: any issuer may issue credentials
+    /// against this open schema. `Some(list)` restricts issuance to the
+    /// listed issuer addresses (an empty list allows nobody).
+    pub authorized_issuers: Option<Vec<Address>>,
 }
 
 #[contracttype]

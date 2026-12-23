@@ -32,7 +32,9 @@ jobs:
         run: cd ui && npm run build
 
       - name: Run SDK tests with coverage
-        run: npm test -- --coverage --coverageThreshold='{"global":{"branches":90,"functions":90,"lines":90,"statements":90}}'
+        # Thresholds (global + protected per-module minimums) live in
+        # jest.config.js and are enforced here without CLI overrides.
+        run: npm test -- --coverage --ci --runInBand
 
       - name: Run SDK testnet integration tests
         # Opt-in: skipped unless secrets are configured for the repository.

@@ -24,7 +24,7 @@ import {
   scValToNative,
 } from 'stellar-sdk';
 import { StellarIdentityConfig, ComplianceRule, ComplianceRuleEnforcement, RuleEvaluationResult, ComplianceResult } from './types';
-import { StellarIdentityError, ComplianceError, ErrorCode } from './errors';
+import { StellarIdentityError, ComplianceError, ErrorCode, mapContractError } from './errors';
 
 let complianceConfig: StellarIdentityConfig | undefined;
 
@@ -932,6 +932,9 @@ function enc(s: string): Uint8Array { return new TextEncoder().encode(s); }
 
 function dec(v: unknown): string {
   if (v instanceof Uint8Array) return new TextDecoder().decode(v);
+  if (Array.isArray(v) && v.every(n => typeof n === 'number')) {
+    return new TextDecoder().decode(Uint8Array.from(v));
+  }
   return String(v ?? '');
 }
 
@@ -1013,110 +1016,418 @@ export function evaluateRuleAgainstScreen(
 // ── Jurisdiction Compliance Rule Engine (#273) ─────────────────────────────
 
 /**
+ * Optional condition attached to a compliance rule registered on-chain.
+ * Amount limits are inclusive i128 values in the smallest unit of the asset
+ * being screened.
+ */
+export interface ComplianceRuleCondition {
+  maxTransactionAmount?: number;
+  minTransactionAmount?: number;
+  requiredCredentialType?: string;
+  minIdentityVerificationLevel?: number;
+}
+
+/** Input supplied to {@link evaluateComplianceRules}. */
+export interface ComplianceEvaluationOptions {
+  transactionAmount?: number;
+  credentialTypes?: string[];
+  identityVerificationLevel?: number;
+}
+
+/** A single rule violation returned by the compliance filter contract. */
+export interface ComplianceRuleViolation {
+  jurisdiction: string;
+  requirement: string;
+  violationDetail: string;
+}
+
+/** Decoded result of evaluating all effective rules for one subject. */
+export interface ComplianceRuleEvaluation {
+  violations: ComplianceRuleViolation[];
+  totalRulesEvaluated: number;
+}
+
+/** Input for one entry in {@link batchEvaluateRules}. */
+export interface BatchComplianceEvaluationInput extends ComplianceEvaluationOptions {
+  subject: string;
+  jurisdiction: string;
+}
+
+/**
+ * Encode a UTF-8 string as a byte array for Soroban `Bytes` parameters.
+ */
+export function encodeStr(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+
+function networkPassphraseFor(network: string): string {
+  switch (network) {
+    case 'mainnet': return Networks.PUBLIC;
+    case 'futurenet': return Networks.FUTURENET;
+    default: return Networks.TESTNET;
+  }
+}
+
+function defaultRpcUrlFor(network: string): string {
+  switch (network) {
+    case 'mainnet': return 'https://soroban-rpc.stellar.org';
+    case 'futurenet': return 'https://rpc-futurenet.stellar.org';
+    default: return 'https://soroban-testnet.stellar.org';
+  }
+}
+
+/**
+ * Resolve the compliance-filter contract configuration used by the standalone
+ * rule-management functions.
+ *
+ * Callers may pass an explicit `StellarIdentityConfig` as the last argument to
+ * each function. When omitted, the configuration is read from the environment:
+ *
+ * - `STELLAR_NETWORK` (default `testnet`)
+ * - `STELLAR_RPC_URL` (defaults to the canonical RPC URL for the network)
+ * - `STELLAR_COMPLIANCE_CONTRACT_ID` (fallback
+ *   `COMPLIANCE_FILTER_CONTRACT_ID` / `COMPLIANCE_CONTRACT_ID`)
+ */
+export function resolveComplianceConfig(
+  config?: Partial<StellarIdentityConfig>,
+): StellarIdentityConfig {
+  const network = config?.network
+    ?? process.env.STELLAR_NETWORK
+    ?? 'testnet';
+  const rpcUrl = config?.rpcUrl
+    ?? process.env.STELLAR_RPC_URL
+    ?? defaultRpcUrlFor(network);
+  const contractId = config?.contracts?.complianceFilter
+    ?? process.env.STELLAR_COMPLIANCE_CONTRACT_ID
+    ?? process.env.COMPLIANCE_FILTER_CONTRACT_ID
+    ?? process.env.COMPLIANCE_CONTRACT_ID;
+
+  if (!contractId) {
+    throw new ComplianceError(
+      ErrorCode.ConfigMissingContract,
+      'No compliance filter contract ID configured. Pass a config with ' +
+        'contracts.complianceFilter or set STELLAR_COMPLIANCE_CONTRACT_ID.',
+      { env: 'STELLAR_COMPLIANCE_CONTRACT_ID' },
+    );
+  }
+
+  return {
+    network,
+    rpcUrl,
+    horizonUrl: config?.horizonUrl,
+    keypair: config?.keypair,
+    networkPassphrase: config?.networkPassphrase ?? networkPassphraseFor(network),
+    protocolVersion: config?.protocolVersion,
+    contracts: {
+      didRegistry: config?.contracts?.didRegistry ?? '',
+      credentialIssuer: config?.contracts?.credentialIssuer ?? '',
+      reputationScore: config?.contracts?.reputationScore ?? '',
+      zkAttestation: config?.contracts?.zkAttestation ?? '',
+      complianceFilter: contractId,
+      schemaRegistry: config?.contracts?.schemaRegistry ?? '',
+    },
+  };
+}
+
+function wrapComplianceError(error: unknown, method: string): StellarIdentityError {
+  if (error instanceof StellarIdentityError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  // Prefer a domain-specific ComplianceError when the contract reported one
+  // of its named/numbered variants; otherwise let mapContractError classify
+  // the transport or simulation failure (NetworkError / ValidationError...).
+  if (/ComplianceFilter|ComplianceError|\b4\d\d\b/i.test(message)) {
+    const mapped = mapContractError(error, { method });
+    if (mapped instanceof ComplianceError) return mapped;
+  }
+  return mapContractError(error, { method });
+}
+
+function extractScValResult(sim: unknown, method: string): xdr.ScVal {
+  const response = sim as {
+    result?: { retval?: xdr.ScVal };
+    error?: unknown;
+    errorResult?: unknown;
+  };
+  if (response?.error !== undefined || response?.errorResult !== undefined) {
+    throw new ComplianceError(
+      ErrorCode.CONTRACT_ERROR,
+      `${method} simulation failed: ${String(response.error ?? response.errorResult)}`,
+      { method, simulationError: response.error ?? response.errorResult },
+    );
+  }
+  const retval = response?.result?.retval;
+  if (!retval) {
+    throw new ComplianceError(
+      ErrorCode.ContractUnexpectedResult,
+      `${method} simulation returned no result value`,
+      { method },
+    );
+  }
+  return retval;
+}
+
+/**
+ * Submit a state-changing compliance-filter contract call.
+ *
+ * Builds a Soroban transaction against `method` with the pre-encoded `args`,
+ * prepares it through RPC, signs with `admin`, and submits it. Throws a typed
+ * `StellarIdentityError` (usually `ComplianceError`) on RPC, contract, or
+ * simulation failure.
+ *
+ * @param method - Contract function name (snake_case)
+ * @param args - Fully encoded `ScVal` arguments matching the Rust signature
+ * @param admin - Keypair paying fees and authorising the call
+ * @param config - Optional configuration override; otherwise environment based
+ */
+export async function callContractMethod(
+  method: string,
+  args: xdr.ScVal[],
+  admin: Keypair,
+  config?: Partial<StellarIdentityConfig>,
+): Promise<void> {
+  const resolved = resolveComplianceConfig(config);
+  try {
+    const rpc = new SorobanRpc.Server(resolved.rpcUrl!);
+    const contract = new Contract(resolved.contracts.complianceFilter);
+    const account = await rpc.getAccount(admin.publicKey());
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: resolved.networkPassphrase ?? networkPassphraseFor(resolved.network),
+    })
+      .addOperation(contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
+
+    const prepared = await rpc.prepareTransaction(tx);
+    prepared.sign(admin);
+    const result = await rpc.sendTransaction(prepared);
+    if (result.status === 'ERROR') {
+      throw wrapComplianceError(
+        new Error(`${method} failed: ${String(result.errorResult ?? 'contract error')}`),
+        method,
+      );
+    }
+  } catch (error) {
+    throw wrapComplianceError(error, method);
+  }
+}
+
+/**
+ * Simulate a read-only compliance-filter contract call.
+ *
+ * Uses a throwaway account for transaction construction (no signature or fee
+ * submission happens). Returns the raw `ScVal` return value. Simulation errors
+ * and missing return values are converted to typed SDK errors.
+ *
+ * @param method - Contract function name (snake_case)
+ * @param args - Fully encoded `ScVal` arguments matching the Rust signature
+ * @param config - Optional configuration override; otherwise environment based
+ */
+export async function simulateContractMethod(
+  method: string,
+  args: xdr.ScVal[],
+  config?: Partial<StellarIdentityConfig>,
+): Promise<xdr.ScVal> {
+  const resolved = resolveComplianceConfig(config);
+  try {
+    const rpc = new SorobanRpc.Server(resolved.rpcUrl!);
+    const contract = new Contract(resolved.contracts.complianceFilter);
+    const dummy = Keypair.random();
+    const account = {
+      accountId: () => dummy.publicKey(),
+      sequenceNumber: () => '0',
+      incrementSequenceNumber: () => {},
+    };
+    const tx = new TransactionBuilder(account as never, {
+      fee: '100',
+      networkPassphrase: resolved.networkPassphrase ?? networkPassphraseFor(resolved.network),
+    })
+      .addOperation(contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
+
+    const sim = await rpc.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(sim)) {
+      const errorResponse = sim as SorobanRpc.Api.SimulateTransactionErrorResponse;
+      throw wrapComplianceError(new Error(errorResponse.error), method);
+    }
+    return extractScValResult(sim, method);
+  } catch (error) {
+    throw wrapComplianceError(error, method);
+  }
+}
+
+function encodeI128(value: number): xdr.ScVal {
+  return nativeToScVal(BigInt(Math.trunc(value)), { type: 'i128' });
+}
+
+function encodeOptionalI128(value: number | undefined): xdr.ScVal {
+  return value == null ? xdr.ScVal.scvVoid() : encodeI128(value);
+}
+
+function encodeBytes(value: string): xdr.ScVal {
+  return nativeToScVal(encodeStr(value), { type: 'bytes' });
+}
+
+function encodeCredentialTypes(values: string[] | undefined): xdr.ScVal {
+  return nativeToScVal(
+    (values ?? []).map(value => encodeStr(value)),
+    { type: 'bytes' },
+  );
+}
+
+function encodeEvaluationInput(input: BatchComplianceEvaluationInput): xdr.ScVal {
+  const condition = {
+    subject: new Address(input.subject).toScVal(),
+    jurisdiction: encodeBytes(input.jurisdiction),
+    transaction_amount: encodeOptionalI128(input.transactionAmount),
+    credential_types: encodeCredentialTypes(input.credentialTypes),
+    identity_verification_level: nativeToScVal(
+      input.identityVerificationLevel ?? 0,
+      { type: 'u32' },
+    ),
+  };
+  return nativeToScVal(condition);
+}
+
+function decodeViolation(raw: unknown): ComplianceRuleViolation {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    jurisdiction: dec(value.jurisdiction),
+    requirement: dec(value.requirement),
+    violationDetail: dec(value.violationDetail ?? value.violation_detail ?? ''),
+  };
+}
+
+function decodeEvaluationResult(raw: unknown): ComplianceRuleEvaluation {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const violations = Array.isArray(value.violations)
+    ? (value.violations as unknown[]).map(decodeViolation)
+    : [];
+  return {
+    violations,
+    totalRulesEvaluated: Number(
+      value.totalRulesEvaluated ?? value.total_rules_evaluated ?? 0,
+    ),
+  };
+}
+
+/**
  * Set the parent jurisdiction for hierarchical rule inheritance.
- * e.g. setJurisdictionParent("EU:DE", "EU") means DE inherits EU rules.
+ * e.g. `setJurisdictionParent(admin, "EU-DE", "EU")` means `EU-DE` inherits
+ * the parent jurisdiction's rules.
+ *
+ * Contract call: `set_jurisdiction_parent(admin: Address, child: Bytes,
+ * parent: Bytes) -> ()`.
+ *
+ * @param admin - Schema/compliance admin keypair authorised on-chain
+ * @param child - Child jurisdiction path
+ * @param parent - Parent jurisdiction path
+ * @param config - Optional SDK configuration override
  */
 export async function setJurisdictionParent(
   admin: Keypair,
   child: string,
   parent: string,
+  config?: Partial<StellarIdentityConfig>,
 ): Promise<void> {
   return callContractMethod('set_jurisdiction_parent', [
-    nativeToScVal(new Address(admin.publicKey()).toScVal()),
-    nativeToScVal(encodeStr(child)),
-    nativeToScVal(encodeStr(parent)),
-  ], admin);
+    new Address(admin.publicKey()).toScVal(),
+    encodeBytes(child),
+    encodeBytes(parent),
+  ], admin, config);
 }
 
 /**
  * Register a compliance rule with evaluation conditions.
+ *
+ * Contract call: `register_compliance_rule_with_conditions(admin: Address,
+ * jurisdiction: Bytes, requirement: Bytes, enforcement: Bytes,
+ * condition: ComplianceRuleCondition) -> ()`.
+ *
+ * The condition map contains optional `i128` amount bounds, an optional
+ * credential type (`Bytes`), and an optional `u32` minimum verification level.
+ *
+ * @param admin - Compliance admin keypair
+ * @param jurisdiction - Jurisdiction path the rule applies to
+ * @param requirement - Human-readable requirement key
+ * @param enforcement - `"mandatory"` or `"advisory"`
+ * @param condition - Optional numeric/credential constraints
+ * @param config - Optional SDK configuration override
  */
 export async function registerComplianceRuleWithConditions(
   admin: Keypair,
   jurisdiction: string,
   requirement: string,
   enforcement: string,
-  condition: {
-    maxTransactionAmount?: number;
-    minTransactionAmount?: number;
-    requiredCredentialType?: string;
-    minIdentityVerificationLevel?: number;
-  },
+  condition: ComplianceRuleCondition,
+  config?: Partial<StellarIdentityConfig>,
 ): Promise<void> {
   const conditionScVal = nativeToScVal({
-    max_transaction_amount: condition.maxTransactionAmount != null
-      ? scValToNative(nativeToScVal(condition.maxTransactionAmount)) : undefined,
-    min_transaction_amount: condition.minTransactionAmount != null
-      ? scValToNative(nativeToScVal(condition.minTransactionAmount)) : undefined,
+    max_transaction_amount: encodeOptionalI128(condition.maxTransactionAmount),
+    min_transaction_amount: encodeOptionalI128(condition.minTransactionAmount),
     required_credential_type: condition.requiredCredentialType != null
-      ? nativeToScVal(encodeStr(condition.requiredCredentialType)) : undefined,
+      ? encodeBytes(condition.requiredCredentialType)
+      : xdr.ScVal.scvVoid(),
     min_identity_verification_level: condition.minIdentityVerificationLevel != null
-      ? scValToNative(nativeToScVal(condition.minIdentityVerificationLevel)) : undefined,
+      ? nativeToScVal(condition.minIdentityVerificationLevel, { type: 'u32' })
+      : xdr.ScVal.scvVoid(),
   });
   return callContractMethod('register_compliance_rule_with_conditions', [
-    nativeToScVal(new Address(admin.publicKey()).toScVal()),
-    nativeToScVal(encodeStr(jurisdiction)),
-    nativeToScVal(encodeStr(requirement)),
-    nativeToScVal(encodeStr(enforcement)),
+    new Address(admin.publicKey()).toScVal(),
+    encodeBytes(jurisdiction),
+    encodeBytes(requirement),
+    encodeBytes(enforcement),
     conditionScVal,
-  ], admin);
+  ], admin, config);
 }
 
 /**
  * Evaluate compliance rules for a subject in a given jurisdiction.
- * Returns violated rules with details.
+ *
+ * Contract call: `evaluate_compliance_rules(input:
+ * ComplianceEvaluationInput) -> ComplianceEvaluationResult`.
+ *
+ * Returns the violated rules (`jurisdiction`, `requirement`,
+ * `violationDetail`) and the number of rules evaluated (including inherited
+ * rules).
+ *
+ * @param subject - Stellar address (G.../C...) of the subject to evaluate
+ * @param jurisdiction - Jurisdiction path to evaluate against
+ * @param options - Transaction amount, presented credential types, and KYC level
+ * @param config - Optional SDK configuration override
  */
 export async function evaluateComplianceRules(
   subject: string,
   jurisdiction: string,
-  options: {
-    transactionAmount?: number;
-    credentialTypes?: string[];
-    identityVerificationLevel?: number;
-  },
-): Promise<{
-  violations: Array<{ jurisdiction: string; requirement: string; violationDetail: string }>;
-  totalRulesEvaluated: number;
-}> {
+  options: ComplianceEvaluationOptions,
+  config?: Partial<StellarIdentityConfig>,
+): Promise<ComplianceRuleEvaluation> {
   const result = await simulateContractMethod('evaluate_compliance_rules', [
-    nativeToScVal({
-      subject: new Address(subject).toScVal(),
-      jurisdiction: nativeToScVal(encodeStr(jurisdiction)),
-      transaction_amount: options.transactionAmount != null
-        ? nativeToScVal(options.transactionAmount) : undefined,
-      credential_types: nativeToScVal(
-        (options.credentialTypes ?? []).map(ct => encodeStr(ct)),
-      ),
-      identity_verification_level: nativeToScVal(options.identityVerificationLevel ?? 0),
-    }),
-  ]);
-  return scValToNative(result) as any;
+    encodeEvaluationInput({ subject, jurisdiction, ...options }),
+  ], config);
+  return decodeEvaluationResult(scValToNative(result));
 }
 
 /**
- * Batch evaluate compliance rules for multiple subjects.
+ * Batch evaluate compliance rules for multiple subjects in one call.
+ *
+ * Contract call: `batch_evaluate_rules(inputs:
+ * Vec<ComplianceEvaluationInput>) -> Vec<ComplianceEvaluationResult>`.
+ *
+ * Returns one decoded result per input, in the same order.
+ *
+ * @param inputs - Subject/jurisdiction/options tuples to evaluate
+ * @param config - Optional SDK configuration override
  */
 export async function batchEvaluateRules(
-  inputs: Array<{
-    subject: string;
-    jurisdiction: string;
-    transactionAmount?: number;
-    credentialTypes?: string[];
-    identityVerificationLevel?: number;
-  }>,
-): Promise<Array<any>> {
+  inputs: BatchComplianceEvaluationInput[],
+  config?: Partial<StellarIdentityConfig>,
+): Promise<ComplianceRuleEvaluation[]> {
   const inputsScVal = nativeToScVal(
-    inputs.map(input => ({
-      subject: new Address(input.subject).toScVal(),
-      jurisdiction: nativeToScVal(encodeStr(input.jurisdiction)),
-      transaction_amount: input.transactionAmount != null
-        ? nativeToScVal(input.transactionAmount) : undefined,
-      credential_types: nativeToScVal(
-        (input.credentialTypes ?? []).map(ct => encodeStr(ct)),
-      ),
-      identity_verification_level: nativeToScVal(input.identityVerificationLevel ?? 0),
-    })),
+    inputs.map(input => encodeEvaluationInput(input)),
   );
-  const result = await simulateContractMethod('batch_evaluate_rules', [inputsScVal]);
-  return scValToNative(result) as any[];
+  const result = await simulateContractMethod('batch_evaluate_rules', [inputsScVal], config);
+  const raw = scValToNative(result);
+  return Array.isArray(raw) ? raw.map(decodeEvaluationResult) : [];
 }

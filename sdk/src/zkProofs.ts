@@ -1267,7 +1267,7 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!credentialHash || credentialHash.length === 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'credentialHash is required');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'credentialHash is required');
     }
     return this.submitProof(
       submitterKeypair,
@@ -1303,10 +1303,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!nationalityCommitment || nationalityCommitment.length === 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'nationalityCommitment is required');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'nationalityCommitment is required');
     }
     if (!Array.isArray(allowedCountries) || allowedCountries.length === 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'allowedCountries must be a non-empty array');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'allowedCountries must be a non-empty array');
     }
     return this.submitProof(
       submitterKeypair,
@@ -1336,10 +1336,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!ageCommitment || ageCommitment.length === 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'ageCommitment is required');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'ageCommitment is required');
     }
     if (typeof minAge !== 'number' || minAge < 0 || minAge > 150) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'minAge must be a number between 0 and 150');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'minAge must be a number between 0 and 150');
     }
     return this.submitProof(
       submitterKeypair,
@@ -1369,10 +1369,10 @@ export class ZKProofsClient {
   ): Promise<string> {
     // Issue #288: Validate public input types
     if (!incomeCommitment || incomeCommitment.length === 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'incomeCommitment is required');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'incomeCommitment is required');
     }
     if (typeof minIncome !== 'number' || minIncome < 0) {
-      throw new StellarIdentityError(ErrorCode.ValidationMissingField, 'minIncome must be a non-negative number');
+      throw new StellarIdentityError(ErrorCode.InvalidInput, 'minIncome must be a non-negative number');
     }
     return this.submitProof(
       submitterKeypair,

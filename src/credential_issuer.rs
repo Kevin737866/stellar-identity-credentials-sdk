@@ -160,6 +160,8 @@ pub enum CredentialIssuerError {
     NotAdmin = 29,
     /// The contract is paused (emergency stop) and the operation is blocked.
     ContractPaused = 30,
+    /// The issuer is not authorized to issue credentials against this schema.
+    IssuerNotAuthorized = 31,
 }
 
 impl From<PauseError> for CredentialIssuerError {
@@ -503,6 +505,16 @@ impl CredentialIssuer {
 
         CredentialSchemaRegistry::validate_schema_exists(env.clone(), schema_id.clone())
             .map_err(|_| CredentialIssuerError::SchemaValidationFailed)?;
+
+        // Schema-level authorization (#165): open schemas use wildcard
+        // authorization, restricted schemas only accept allowlisted issuers.
+        if !CredentialSchemaRegistry::is_authorized_issuer(
+            env.clone(),
+            schema_id.clone(),
+            issuer.clone(),
+        ) {
+            return Err(CredentialIssuerError::IssuerNotAuthorized);
+        }
 
         validation::require_non_zero_address(&env, &issuer)?;
         validation::require_non_zero_address(&env, &subject)?;
@@ -3871,6 +3883,140 @@ mod tests {
             .err()
             .unwrap(),
             CredentialIssuerError::FieldTooLong
+        );
+    }
+
+    // ── Schema-level issuer authorization (#165) ──────────────────────────
+
+    fn register_host_schema(env: &Env, host: &Address, owner: &Address, schema_id: &Bytes) {
+        use crate::schema_registry::CredentialSchemaRegistry;
+        frame(env, host, || {
+            CredentialSchemaRegistry::register_schema(
+                env.clone(),
+                owner.clone(),
+                schema_id.clone(),
+                Bytes::from_slice(env, b"{}"),
+            )
+        })
+        .unwrap();
+    }
+
+    fn issue_with_schema(
+        env: &Env,
+        host: &Address,
+        issuer: &Address,
+        subject: &Address,
+        schema_id: &Bytes,
+    ) -> Result<Bytes, CredentialIssuerError> {
+        frame(env, host, || {
+            CredentialIssuer::issue_credential_with_schema(
+                env.clone(),
+                issuer.clone(),
+                subject.clone(),
+                make_cred_type(env),
+                Bytes::from_slice(env, b"{\"name\":\"Alice\"}"),
+                schema_id.clone(),
+                None,
+                Bytes::from_slice(env, b"valid_proof"),
+            )
+        })
+    }
+
+    #[test]
+    fn test_issue_with_restricted_schema_accepts_authorized_issuer() {
+        use crate::schema_registry::CredentialSchemaRegistry;
+        let (env, host) = setup_env();
+        let owner = Address::generate(&env);
+        let allowed = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let schema_id = Bytes::from_slice(&env, b"restricted-allowed");
+
+        register_host_schema(&env, &host, &owner, &schema_id);
+        frame(&env, &host, || {
+            CredentialSchemaRegistry::authorize_issuer(
+                env.clone(),
+                owner.clone(),
+                schema_id.clone(),
+                allowed.clone(),
+            )
+        })
+        .unwrap();
+
+        assert!(issue_with_schema(&env, &host, &allowed, &subject, &schema_id).is_ok());
+    }
+
+    #[test]
+    fn test_issue_with_restricted_schema_rejects_unauthorized_issuer() {
+        use crate::schema_registry::CredentialSchemaRegistry;
+        let (env, host) = setup_env();
+        let owner = Address::generate(&env);
+        let allowed = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let schema_id = Bytes::from_slice(&env, b"restricted-denied");
+
+        register_host_schema(&env, &host, &owner, &schema_id);
+        frame(&env, &host, || {
+            CredentialSchemaRegistry::authorize_issuer(
+                env.clone(),
+                owner.clone(),
+                schema_id.clone(),
+                allowed.clone(),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            issue_with_schema(&env, &host, &unauthorized, &subject, &schema_id),
+            Err(CredentialIssuerError::IssuerNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn test_issue_with_open_schema_uses_wildcard_authorization() {
+        let (env, host) = setup_env();
+        let owner = Address::generate(&env);
+        let any_issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let schema_id = Bytes::from_slice(&env, b"open-wildcard");
+
+        register_host_schema(&env, &host, &owner, &schema_id);
+
+        assert!(issue_with_schema(&env, &host, &any_issuer, &subject, &schema_id).is_ok());
+    }
+
+    #[test]
+    fn test_issue_with_revoked_issuer_is_rejected() {
+        use crate::schema_registry::CredentialSchemaRegistry;
+        let (env, host) = setup_env();
+        let owner = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let schema_id = Bytes::from_slice(&env, b"revoked-issuer");
+
+        register_host_schema(&env, &host, &owner, &schema_id);
+        frame(&env, &host, || {
+            CredentialSchemaRegistry::authorize_issuer(
+                env.clone(),
+                owner.clone(),
+                schema_id.clone(),
+                issuer.clone(),
+            )
+        })
+        .unwrap();
+        frame(&env, &host, || {
+            CredentialSchemaRegistry::revoke_issuer(
+                env.clone(),
+                owner.clone(),
+                schema_id.clone(),
+                issuer.clone(),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            issue_with_schema(&env, &host, &issuer, &subject, &schema_id),
+            Err(CredentialIssuerError::IssuerNotAuthorized)
         );
     }
 }

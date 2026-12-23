@@ -18,7 +18,7 @@ import {
   xdr,
 } from 'stellar-sdk';
 import { StellarIdentityConfig } from './types';
-import { StellarIdentityError, ErrorCode } from './errors';
+import { StellarIdentityError, ConfigurationError, ErrorCode } from './errors';
 import { Logger } from './logger';
 
 const encoder = new TextEncoder();
@@ -117,11 +117,7 @@ export class StatusListClient {
 
   constructor(config: StellarIdentityConfig, contractAddress: string) {
     this.config = config;
-    this.rpc = new SorobanRpc.Server(config.rpcUrl ?? (config.network === 'mainnet'
-      ? 'https://soroban-rpc.stellar.org'
-      : config.network === 'futurenet'
-        ? 'https://rpc-futurenet.stellar.org'
-        : 'https://soroban-testnet.stellar.org'));
+    this.rpc = new SorobanRpc.Server(config.rpcUrl ?? '');
     this.contract = new Contract(contractAddress);
     this.logger = Logger.get('status-list');
     this.networkPassphrase = config.networkPassphrase ?? Networks.TESTNET;
@@ -250,7 +246,7 @@ export class StatusListClient {
   private async simulateRead(method: string, args: xdr.ScVal[]): Promise<xdr.ScVal> {
     const source = this.config.keypair?.publicKey();
     if (!source) {
-      throw new StellarIdentityError(
+      throw new ConfigurationError(
         ErrorCode.ConfigMissingKeypair,
         'keypair is required for status list read operations',
       );

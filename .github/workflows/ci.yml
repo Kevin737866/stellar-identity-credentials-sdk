@@ -20,7 +20,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   NODE_VERSION: "20"
-  RUST_TOOLCHAIN: "stable"
+  RUST_TOOLCHAIN: "1.91.0"
 
 jobs:
   lockfile-consistency:
@@ -46,6 +46,13 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          pinned="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          active="$(rustc --version | awk '{print $2}')"
+          echo "rust-toolchain.toml=$pinned rustc=$active"
+          test "$active" = "$pinned"
 
       - name: Verify Cargo.lock consistency
         run: cargo metadata --locked --format-version 1 > /dev/null
@@ -107,8 +114,10 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Run unit tests
-        run: npm test -- --ci
+      - name: Run unit tests with coverage
+        # Coverage is part of the required merge gate. Thresholds are read from
+        # jest.config.js (global floor + protected per-module minimums).
+        run: npm test -- --ci --coverage
 
   rust-fmt:
     name: Rust Format Check
@@ -136,7 +145,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.91.0
           target: wasm32-unknown-unknown
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin --locked
@@ -223,7 +232,7 @@ jobs:
         run: python3 scripts/check-rust-fn-length.py --max 100 src
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.91.0
       - name: Run bounded property tests (reputation scoring invariants)
         env:
           PROPTEST_CASES: 256

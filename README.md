@@ -133,9 +133,16 @@ See [`docs/cli-guide.md`](docs/cli-guide.md) for the full command reference.
 
 ### Prerequisites
 
-- Node.js 18+ 
-- Rust 1.70+ (for contract development)
+- Node.js 18+
+- Rust **1.91.0** (for contract development) — pinned in `rust-toolchain.toml`
+  and used by every CI workflow. `rustup` installs the pinned toolchain
+  automatically when you run `cargo` from the repository root.
 - Stellar CLI (soroban-cli)
+
+The Rust dependency graph is locked by the committed `Cargo.lock`. In
+particular `ethnum` is locked at `1.5.2`, which compiles cleanly on the pinned
+1.91.0 toolchain; do not run `cargo update` without re-verifying
+`cargo test --locked` on that toolchain.
 
 ### Install the SDK
 
@@ -787,6 +794,14 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 - **SDK Functions**: 50+ API methods
 - **React Components**: 6 major components
 - **Examples**: 4 comprehensive use cases
+- **SDK Coverage**: measured by Jest in the required CI job
+  (`ts-unit-tests`, `npm test -- --ci --coverage`). Thresholds are pinned to the
+  measured baseline: **58 % statements, 44 % branches, 47 % functions, 59 %
+  lines** globally, with explicit per-module minimums for `zkProofs.ts`,
+  `credentialClient.ts`, `didClient.ts`, `compliance.ts`, `errors.ts`,
+  `retry.ts`, and `cacheBackend.ts` (see `jest.config.js` and
+  `scripts/check-sdk-coverage.py`). A regression in any protected module fails
+  CI; `quality.yml` and `typescript-ci.yml` align with `jest.config.js`.
 - **Rust Coverage**: measured by `cargo tarpaulin` in CI (`coverage-rust` job)
   and published as a build artefact. The gate is scoped to the compiled contract
   modules declared in `src/lib.rs`; test modules and undeclared files are
